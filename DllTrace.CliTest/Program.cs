@@ -1,0 +1,240 @@
+using System.Diagnostics;
+using DllTrace.Core;
+using DllTrace.Export;
+
+// 自检模式: 不依赖系统文件, 覆盖纯函数与合成 PE 解析 (dotnet run -- --selftest)
+if (args.Length > 0 && args[0] == "--selftest")
+    return SelfTest.Run();
+
+// 无界面冒烟测试: 分析 notepad.exe -> 导出 DLL -> 生成 manifest
+string target = args.Length > 0 ? args[0] : @"C:\Windows\System32\notepad.exe";
+string exportDir = args.Length > 1 ? args[1] : Path.Combine(AppContext.BaseDirectory, "test-output");
+
+Console.WriteLine($"目标: {target}");
+if (!File.Exists(target)) { Console.WriteLine("目标不存在!"); return 2; }
+
+var pe = PeParser.Parse(target);
+Console.WriteLine($"PE 解析: 架构={PeParser.ArchToString(pe.Arch)} 直接导入={pe.ImportDlls.Count} 延迟导入={pe.DelayImportDlls.Count} 错误={pe.Error ?? "无"}");
+if (pe.Error != null) return 2;
+
+var resolver = new DependencyResolver(target, pe);
+var (dlls, log) = resolver.Analyze(target, pe);
+
+Console.WriteLine($"\n依赖总数: {dlls.Count}");
+Console.WriteLine($"已找到: {dlls.Count(d => d.Found)}  缺失: {dlls.Count(d => !d.Found)}  系统组件: {dlls.Count(d => d.Found && d.IsSystem)}  架构不匹配: {dlls.Count(d => d.ArchMismatch)}");
+
+Console.WriteLine("\n-- 缺失列表 --");
+foreach (var d in dlls.Where(d => !d.Found)) Console.WriteLine($"  {d.Name}  (被 {d.RequestedBy} 引用)");
+
+Console.WriteLine("\n-- 层级 0 (直接依赖) --");
+foreach (var d in dlls.Where(d => d.Level == 0))
+    Console.WriteLine($"  {d.Name,-40} found={d.Found} sys={d.IsSystem} apiSet={d.IsApiSet} arch={d.Arch} path={d.FullPath}");
+
+Console.WriteLine("\n-- 导出 (排除系统 DLL = " + (args.Length > 2 ? args[2] == "true" : true)
+    + ", 最小启动集 = " + (args.Length > 3 ? args[3] == "true" : false) + ") --");
+bool exclude = args.Length > 2 ? args[2] == "true" : true;
+bool minimal = args.Length > 3 && args[3] == "true";
+int startupCount = dlls.Count(d => d.Found && !d.IsSystem && d.RequiredAtStartup);
+int delayOnly = dlls.Count(d => d.Found && !d.IsSystem && !d.RequiredAtStartup);
+Console.WriteLine($"非系统依赖: 启动必需 {startupCount} 个 / 仅延迟加载可达 {delayOnly} 个");
+// 第 4 个参数之后可传 "忽略列表" (逗号分隔) 模拟 GUI 的忽略机制
+var ignored = args.Length > 4
+    ? args[4].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(SystemInfo.NormalizeName).ToHashSet()
+    : null;
+if (ignored != null) Console.WriteLine($"模拟忽略列表: {string.Join(", ", ignored)}");
+var (records, fatal, complete) = DllExporter.Export(dlls, exportDir, exclude, null, null, default, minimal, ignored);
+if (fatal != null) { Console.WriteLine("导出致命错误: " + fatal); return 1; }
+foreach (var r in records)
+    Console.WriteLine($"  [{CopyOutcomeText.Of(r.Outcome)}] {r.Dll.Name}  {r.Detail}");
+
+string manifest = Path.Combine(exportDir, "manifest.txt");
+var (ok, err) = ManifestWriter.Write(manifest, target, pe.Arch, dlls, records, exportDir, exclude, false, complete);
+Console.WriteLine($"\nmanifest.txt 生成: {ok} {err ?? ""} -> {manifest}");
+Console.WriteLine($"导出完整性: {(complete ? "通过" : "有缺项")}");
+
+foreach (var o in Enum.GetValues<CopyOutcome>())
+{
+    int c = records.Count(r => r.Outcome == o);
+    if (c > 0) Console.WriteLine($"  [{CopyOutcomeText.Of(o)}] {c} 个");
+}
+// 复制结果与实际文件核对 (包含 .DRV 等非 .dll 扩展名的模块, 排除清单文件)
+int copied = records.Count(r => r.Outcome is CopyOutcome.Success or CopyOutcome.Overwritten);
+int actual = Directory.GetFiles(exportDir).Count(f =>
+    !Path.GetFileName(f).Equals("manifest.txt", StringComparison.OrdinalIgnoreCase));
+Console.WriteLine($"记录复制 {copied} 个 / 目录实际 {actual} 个文件 -> {(copied == actual ? "一致 ✓" : "不一致 ✗")}");
+
+return copied == actual && ok ? 0 : 1;
+
+/// <summary>断言式自检: 纯函数 + 内存合成 PE, 不依赖任何系统文件。</summary>
+internal static class SelfTest
+{
+    private static int _fail;
+
+    private static void Check(bool cond, string name)
+    {
+        Console.WriteLine($"  {(cond ? "PASS" : "FAIL")}  {name}");
+        if (!cond) _fail++;
+    }
+
+    public static int Run()
+    {
+        Console.WriteLine("== DllTrace 自检 ==");
+
+        // 1. 名称规范化
+        Check(SystemInfo.NormalizeName("KERNEL32") == "kernel32.dll", "NormalizeName: 补后缀+小写");
+        Check(SystemInfo.NormalizeName("  Foo.DLL ") == "foo.dll", "NormalizeName: 去空白");
+
+        // 2. API Set 识别
+        Check(SystemInfo.IsApiSetName("api-ms-win-core-file-l1-1-0.dll"), "IsApiSetName: api-ms-*");
+        Check(SystemInfo.IsApiSetName("EXT-MS-WIN-X.DLL"), "IsApiSetName: ext-ms-* 大小写");
+        Check(!SystemInfo.IsApiSetName("kernel32.dll"), "IsApiSetName: 普通 DLL 不误判");
+
+        // 2.5 可再分发包运行库识别 (VC++/MFC 运行库不算系统组件, 导出必须携带)
+        Check(SystemInfo.IsRedistributableRuntime("mfc140u.dll"), "Redistributable: mfc140u.dll");
+        Check(SystemInfo.IsRedistributableRuntime("MFC140.DLL"), "Redistributable: 大小写不敏感");
+        Check(SystemInfo.IsRedistributableRuntime("msvcp140_1.dll"), "Redistributable: msvcp140_1.dll");
+        Check(SystemInfo.IsRedistributableRuntime("vcruntime140.dll"), "Redistributable: vcruntime140.dll");
+        Check(SystemInfo.IsRedistributableRuntime("mfc140chs.dll"), "Redistributable: MFC 语言资源");
+        Check(SystemInfo.IsRedistributableRuntime("msvcm80.dll"), "Redistributable: VC++ 托管 CRT");
+        Check(SystemInfo.IsRedistributableRuntime("d3dx9_43.dll"), "Redistributable: DirectX 重发布包");
+        Check(SystemInfo.IsRedistributableRuntime("xinput1_3.dll"), "Redistributable: XInput 重发布包");
+        Check(!SystemInfo.IsRedistributableRuntime("mfcache.dll"), "Redistributable: 非 mfc+数字 不误判");
+        Check(!SystemInfo.IsRedistributableRuntime("dxgi.dll"), "Redistributable: 系统 DLL 不误判");
+        Check(!SystemInfo.IsSystemComponent("mfc140u.dll", @"C:\Windows\System32\mfc140u.dll"),
+            "IsSystemComponent: System32 中的 MFC 运行库不算系统组件");
+        Check(SystemInfo.IsSystemComponent("kernel32.dll", @"C:\Windows\System32\kernel32.dll"),
+            "IsSystemComponent: 系统 DLL 仍正确判定");
+
+        // 2.6 原生自带判定: System32 中厂商非 Microsoft 的 DLL (后续安装) 应判为非系统组件
+        string? thirdParty = null;
+        try
+        {
+            foreach (var f in Directory.EnumerateFiles(SystemInfo.System32Dir, "*.dll"))
+            {
+                string? company = null;
+                try { company = FileVersionInfo.GetVersionInfo(f).CompanyName; } catch { }
+                if (!string.IsNullOrWhiteSpace(company) &&
+                    !company.Contains("Microsoft", StringComparison.OrdinalIgnoreCase))
+                { thirdParty = f; break; }
+            }
+        }
+        catch { }
+        if (thirdParty != null)
+            Check(!SystemInfo.IsSystemComponent(Path.GetFileName(thirdParty), thirdParty),
+                $"IsSystemComponent: 后续安装的非微软 DLL 判为非系统 ({Path.GetFileName(thirdParty)})");
+        else
+            Console.WriteLine("  SKIP  原生自带判定: 本机 System32 未发现非微软厂商 DLL");
+
+        // 3. 机器类型映射
+        Check(PeParser.MachineToArch(0x014C) == PeArch.X86, "MachineToArch: I386 -> X86");
+        Check(PeParser.MachineToArch(0x8664) == PeArch.X64, "MachineToArch: AMD64 -> X64");
+        Check(PeParser.MachineToArch(0xAA64) == PeArch.ARM64, "MachineToArch: ARM64");
+        Check(PeParser.ArchToString(PeArch.Unknown) == "未知", "ArchToString: Unknown");
+
+        // 4. 合成 PE (x64, 1 个静态导入 FOO.dll + 1 个延迟导入 BAR.dll)
+        string tmpDir = Path.Combine(Path.GetTempPath(), "dlltrace-selftest");
+        Directory.CreateDirectory(tmpDir);
+        string pePath = Path.Combine(tmpDir, "synthetic.exe");
+        File.WriteAllBytes(pePath, BuildSyntheticPe());
+        var info = PeParser.Parse(pePath);
+        Check(info.Error == null, $"合成 PE 解析无错误 (实际: {info.Error ?? "无"})");
+        Check(info.Arch == PeArch.X64, "合成 PE 架构 = x64");
+        Check(info.ImportDlls.Count == 1 && info.ImportDlls[0] == "FOO.dll", "合成 PE 静态导入 = FOO.dll");
+        Check(info.DelayImportDlls.Count == 1 && info.DelayImportDlls[0] == "BAR.dll", "合成 PE 延迟导入 = BAR.dll");
+
+        // 5. 非法输入不抛异常
+        string bad = Path.Combine(tmpDir, "notpe.exe");
+        File.WriteAllBytes(bad, new byte[] { 0x4D, 0x5A, 0x00, 0x00 });
+        var badInfo = PeParser.Parse(bad);
+        Check(badInfo.Error != null, "残缺 PE 返回错误而非抛异常");
+
+        // 6. 最小集导出语义: 非系统 DLL 全部携带 (含延迟加载依赖), 系统 DLL 排除
+        string miniRoot = Path.Combine(Path.GetTempPath(), "dlltrace-minimal-test");
+        Directory.CreateDirectory(miniRoot);
+        string mfcPath = Path.Combine(miniRoot, "mfc140u.dll");
+        File.WriteAllText(mfcPath, "dummy");
+        var exportInput = new List<DllInfo>
+        {
+            new() { Name = "mfc140u.dll", FullPath = mfcPath, Found = true, IsSystem = false, RequiredAtStartup = false },
+            new() { Name = "kernel32.dll", FullPath = mfcPath, Found = true, IsSystem = true, RequiredAtStartup = true },
+        };
+        string outDir = Path.Combine(miniRoot, "out");
+        var (miniRecords, miniFatal, miniComplete) = DllExporter.Export(
+            exportInput, outDir, excludeSystem: false, minimalStartupOnly: true);
+        Check(miniFatal == null, "最小集导出: 无致命错误");
+        Check(miniRecords.First(r => r.Dll.Name == "mfc140u.dll").Outcome is CopyOutcome.Success or CopyOutcome.Overwritten,
+            "最小集导出: 延迟加载的非系统 DLL (mfc140u) 也复制");
+        Check(miniRecords.First(r => r.Dll.Name == "kernel32.dll").Outcome == CopyOutcome.SkippedMinimal,
+            "最小集导出: 系统 DLL 跳过");
+        Check(miniComplete, "最小集导出: 完整性通过");
+        try { Directory.Delete(miniRoot, true); } catch { }
+
+        try { Directory.Delete(tmpDir, true); } catch { }
+        Console.WriteLine($"\n结果: {_fail} 项失败");
+        return _fail == 0 ? 0 : 1;
+    }
+
+    /// <summary>手工构造最小 PE32+ 文件: 导入表 FOO.dll, 延迟导入表 BAR.dll。</summary>
+    private static byte[] BuildSyntheticPe()
+    {
+        const int peOff = 0x40;
+        const int optOff = peOff + 4 + 20;          // 0x74
+        const int optSize = 240;                     // PE32+ 标准 OptionalHeader
+        const int secOff = optOff + optSize;         // 0x164
+        const int rawPtr = 0x400;
+        const int importRva = 0x1000;                // 描述符数组起始 RVA
+
+        int total = rawPtr + 0x2000;
+        var b = new byte[total];
+
+        void W32(int off, uint v) { b[off] = (byte)v; b[off + 1] = (byte)(v >> 8); b[off + 2] = (byte)(v >> 16); b[off + 3] = (byte)(v >> 24); }
+        void W16(int off, ushort v) { b[off] = (byte)v; b[off + 1] = (byte)(v >> 8); }
+        void WStr(int off, string s) { foreach (var c in s) b[off++] = (byte)c; b[off] = 0; }
+
+        // DOS 头
+        b[0] = 0x4D; b[1] = 0x5A;                    // 'MZ'
+        W32(0x3C, peOff);                            // e_lfanew
+
+        // PE 签名 + COFF
+        W32(peOff, 0x00004550);                      // 'PE\0\0'
+        W16(peOff + 4, 0x8664);                      // Machine = AMD64
+        W16(peOff + 6, 1);                           // NumberOfSections
+        W16(optOff - 4, optSize);                    // SizeOfOptionalHeader (位于 COFF 尾部)
+        W16(optOff - 2, 0x0022);                     // Characteristics
+
+        // OptionalHeader (PE32+)
+        W16(optOff, 0x020B);                         // Magic PE32+
+        W32(optOff + 108, 16);                       // NumberOfRvaAndSizes
+        // 数据目录[1] = 导入表 (RVA=importRva, size=20*2)
+        W32(optOff + 112 + 1 * 8, importRva);
+        W32(optOff + 112 + 1 * 8 + 4, 40);
+        // 数据目录[13] = 延迟导入表
+        W32(optOff + 112 + 13 * 8, importRva + 0x100);
+        W32(optOff + 112 + 13 * 8 + 4, 32 * 2);
+
+        // 节表: .text, VA=0x1000, raw=0x2000 @ rawPtr
+        WStr(secOff, ".text");
+        W32(secOff + 8, 0x2000);                     // VirtualSize
+        W32(secOff + 12, 0x1000);                    // VirtualAddress
+        W32(secOff + 16, 0x2000);                    // SizeOfRawData
+        W32(secOff + 20, rawPtr);                    // PointerToRawData
+
+        int r(int rva) => rawPtr + (rva - 0x1000);   // RVA -> 文件偏移
+
+        // 静态导入描述符 @ 0x1000: 1 项 + 全零终止
+        W32(r(importRva), importRva + 0x40);         // OriginalFirstThunk -> 0x1040
+        W32(r(importRva) + 12, importRva + 0x80);    // Name RVA -> "FOO.dll" @ 0x1080
+        W32(r(importRva) + 16, importRva + 0x50);    // FirstThunk
+        W32(r(importRva + 0x40), importRva + 0x20);  // INT 项 -> Hint/Name @ 0x1020
+        W16(r(importRva + 0x22), 0);                 // Hint = 0
+        WStr(r(importRva + 0x24), "Kernel32Ordinal"); // Hint/Name
+        WStr(r(importRva + 0x80), "FOO.dll");
+
+        // 延迟导入描述符 @ 0x1100: 1 项 + 全零终止
+        W32(r(importRva + 0x100), 1);                // grAttrs (RVA 模式)
+        W32(r(importRva + 0x100) + 4, importRva + 0x180); // DllName RVA -> "BAR.dll" @ 0x1180
+        WStr(r(importRva + 0x180), "BAR.dll");
+
+        return b;
+    }
+}

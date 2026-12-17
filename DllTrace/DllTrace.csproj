@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>DllTrace</AssemblyName>
+    <RootNamespace>DllTrace</RootNamespace>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Version>1.0.0</Version>
+    <Product>DllTrace - DLL 依赖分析与导出工具</Product>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <!-- 打包相关: 调试符号内嵌, 发布产物不产生 .pdb -->
+    <DebugType>embedded</DebugType>
+    <!-- WinForms 不支持 IL 裁剪 (PublishTrimmed 不受支持), 保持默认关闭 -->
+    <PublishReadyToRun Condition="'$(Configuration)' == 'Release'">false</PublishReadyToRun>
+  </PropertyGroup>
+
+</Project>

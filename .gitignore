@@ -1,0 +1,21 @@
+# ---- 构建产物 ----
+bin/
+obj/
+.vs/
+*.user
+
+# 发布物 exe (用 DllTrace/publish.bat 或 dotnet publish 重新生成)
+DllTrace/publish/standalone/
+DllTrace/publish/framework-dependent/
+
+# ---- 工作区私有数据 ----
+.workbuddy/
+
+# ---- 验证样例二进制 (用 验证样例/make_fixture.py 重新生成) ----
+验证样例/验证程序.exe
+验证样例/msimg32.dll
+
+# ---- 临时输出 ----
+output/
+tmp-scan/
+tmp_*/

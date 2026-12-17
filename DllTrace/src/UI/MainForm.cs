@@ -1,0 +1,1258 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Windows.Forms;
+using DllTrace.Core;
+using DllTrace.Export;
+
+namespace DllTrace.UI;
+
+public sealed class MainForm : Form
+{
+    // ---- 主题色 ----
+    private static readonly Color AccentColor = Color.FromArgb(37, 99, 235);      // 主蓝
+    private static readonly Color DangerColor = Color.FromArgb(220, 38, 38);      // 缺失红
+    private static readonly Color WarnColor = Color.FromArgb(217, 119, 6);        // 不匹配橙
+    private static readonly Color OkColor = Color.FromArgb(22, 140, 76);          // 找到绿
+    private static readonly Color MutedColor = Color.FromArgb(107, 114, 128);     // 次要灰
+    private static readonly Color PageBg = Color.FromArgb(243, 244, 246);         // 页面底色
+    private static readonly Color DropZoneIdle = Color.FromArgb(239, 246, 255);   // 拖拽区平时
+    private static readonly Color DropZoneHot = Color.FromArgb(219, 234, 254);    // 拖拽悬停
+
+    // ---- 控件 ----
+    private Panel _dropZone = null!;
+    private Label _lblDropTitle = null!;
+    private Label _lblDropTarget = null!;
+    private Button _btnReanalyze = null!;
+    private FlowLayoutPanel _summaryPanel = null!;
+    private List<(Label num, Func<int> value, Color hot)> _chips = new();
+    private Panel _filterPanel = null!;
+    private ComboBox _cboStatus = null!;
+    private ComboBox _cboType = null!;
+    private ComboBox _cboStartup = null!;
+    private CheckBox _chkMismatch = null!;
+    private TextBox _txtSearch = null!;
+    private Button _btnResetFilter = null!;
+    private DataGridView _grid = null!;
+    private TextBox _txtExportDir = null!;
+    private CheckBox _chkExcludeSystem = null!;
+    private CheckBox _chkCopyExe = null!;
+    private CheckBox _chkMinimal = null!;
+    private Button _btnManifestOnly = null!;
+    private Button _btnExport = null!;
+    private Button _btnOpenDir = null!;
+    private ToolStripStatusLabel _statusLabel = null!;
+    private ToolStripProgressBar _progress = null!;
+    private ToolStripStatusLabel _btnCancel = null!;
+
+    // ---- 状态 ----
+    private PeInfo? _exePe;
+    private string _exePath = "";
+    private List<DllInfo> _results = new();
+    private CancellationTokenSource? _ctSource;
+    private bool _busy;
+    private string _lastExportDir = "";
+    /// <summary>用户标记为可忽略的缺失 DLL（规范化名称），持久化到设置文件。</summary>
+    private HashSet<string> _ignoredMissing = new(StringComparer.Ordinal);
+    // 表格排序状态: null = 默认排序 (层级->名称)
+    private string? _sortColumn;
+    private bool _sortAsc = true;
+
+    public MainForm()
+    {
+        BuildUi();
+        // 标题栏与任务栏使用 exe 内嵌的应用图标 (默认 WinForms 通用图标与产品观感不符)
+        try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+        catch { /* 提取失败时保留默认图标 */ }
+    }
+
+    // ================= 界面构建 =================
+
+    private void BuildUi()
+    {
+        Text = "DllTrace - DLL 依赖分析与导出工具";
+        Font = new Font("Microsoft YaHei UI", 9.5F);
+        MinimumSize = new Size(1020, 700);
+        Size = new Size(1220, 780);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = PageBg;
+        DoubleBuffered = true;
+
+        // 全窗口拖拽支持（窗体本身）
+        AllowDrop = true;
+        DragEnter += OnFormDragEnter;
+        DragLeave += OnFormDragLeave;
+        DragDrop += OnFormDragDrop;
+
+        // ---- 标题栏 ----
+        var header = new Panel { Dock = DockStyle.Top, Height = 56, BackColor = Color.White };
+        header.Paint += (s, e) =>
+            e.Graphics.DrawLine(new Pen(Color.FromArgb(229, 231, 235)), 0, header.Height - 1, header.Width, header.Height - 1);
+        header.Controls.Add(new Label
+        {
+            Text = "DllTrace",
+            Font = new Font("Microsoft YaHei UI", 15F, FontStyle.Bold),
+            ForeColor = AccentColor,
+            AutoSize = true,
+            Location = new Point(18, 8),
+        });
+        header.Controls.Add(new Label
+        {
+            Text = "DLL 依赖分析与导出工具 · 纯静态分析 · 拖拽 EXE 即可开始",
+            ForeColor = MutedColor,
+            AutoSize = true,
+            Location = new Point(160, 20),
+        });
+
+        // ---- 拖拽区 / 目标选择区 ----
+        _dropZone = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 66,
+            BackColor = DropZoneIdle,
+            Margin = new Padding(14, 12, 14, 0),
+        };
+        _dropZone.Paint += DrawDropZoneBorder;
+        _dropZone.Click += OnBrowseExe;
+        _dropZone.Cursor = Cursors.Hand;
+        _dropZone.AllowDrop = true;
+        _dropZone.DragEnter += OnFormDragEnter;
+        _dropZone.DragLeave += OnFormDragLeave;
+        _dropZone.DragDrop += OnFormDragDrop;
+
+        _lblDropTitle = new Label
+        {
+            Text = "将 EXE 文件拖拽到窗口任意位置，或点击此处选择",
+            Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold),
+            ForeColor = AccentColor,
+            AutoSize = true,
+            Location = new Point(18, 13),
+            BackColor = Color.Transparent,
+        };
+        _lblDropTarget = new Label
+        {
+            Text = "",
+            ForeColor = MutedColor,
+            AutoSize = false,
+            Size = new Size(820, 22),
+            Location = new Point(20, 38),
+            TextAlign = ContentAlignment.MiddleLeft,
+            BackColor = Color.Transparent,
+        };
+        _btnReanalyze = new Button
+        {
+            Text = "重新分析",
+            Size = new Size(96, 30),
+            FlatStyle = FlatStyle.Flat,
+            BackColor = AccentColor,
+            ForeColor = Color.White,
+            Enabled = false,
+        };
+        _btnReanalyze.FlatAppearance.BorderSize = 0;
+        _btnReanalyze.Click += OnAnalyze;
+        _dropZone.Resize += (_, _) =>
+            _btnReanalyze.Location = new Point(_dropZone.Width - _btnReanalyze.Width - 16, 18);
+
+        // 修复: Panel 的 Click 不会被子控件 (Label) 触发 —— 拖拽区文字是 Label,
+        // 点在文字上时必须把点击转发给浏览处理, 否则"点击此处更换"无响应。
+        _lblDropTitle.Click += OnBrowseExe;
+        _lblDropTarget.Click += OnBrowseExe;
+        _lblDropTitle.Cursor = Cursors.Hand;
+        _lblDropTarget.Cursor = Cursors.Hand;
+
+        _dropZone.Controls.Add(_lblDropTitle);
+        _dropZone.Controls.Add(_lblDropTarget);
+        _dropZone.Controls.Add(_btnReanalyze);
+
+        // ---- 摘要统计条 ----
+        _summaryPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            Height = 50,
+            WrapContents = false,
+            Padding = new Padding(14, 8, 0, 0),
+            BackColor = PageBg,
+            Visible = false,
+        };
+
+        // ---- 筛选行: 状态 / 类型 / 启动性 / 架构不匹配 / 关键词, 可组合, 可重置 ----
+        _filterPanel = new Panel
+        {
+            Dock = DockStyle.Top,
+            Height = 42,
+            BackColor = PageBg,
+            Padding = new Padding(14, 4, 14, 0),
+            Visible = false,
+        };
+        var lblStatus = new Label { Text = "状态:", AutoSize = true, Location = new Point(14, 10), ForeColor = MutedColor };
+        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
+        _cboStatus.Items.AddRange(new object[] { "全部", "仅已找到", "仅缺失", "仅按需组件" });
+        _cboStatus.SelectedIndex = 0;
+        _cboStatus.SelectedIndexChanged += (_, _) => FillGrid();
+
+        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(158, 10), ForeColor = MutedColor };
+        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 108, FlatStyle = FlatStyle.Flat, Location = new Point(200, 7) };
+        _cboType.Items.AddRange(new object[] { "全部", "仅系统组件", "仅应用/第三方", "仅 API Set" });
+        _cboType.SelectedIndex = 0;
+        _cboType.SelectedIndexChanged += (_, _) => FillGrid();
+
+        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(320, 10), ForeColor = MutedColor };
+        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112, FlatStyle = FlatStyle.Flat, Location = new Point(362, 7) };
+        _cboStartup.Items.AddRange(new object[] { "全部", "仅启动必需", "仅延迟加载" });
+        _cboStartup.SelectedIndex = 0;
+        _cboStartup.SelectedIndexChanged += (_, _) => FillGrid();
+
+        _chkMismatch = new CheckBox
+        {
+            Text = "仅架构不匹配",
+            AutoSize = true,
+            Location = new Point(486, 10),
+        };
+        _chkMismatch.CheckedChanged += (_, _) => FillGrid();
+
+        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(604, 10), ForeColor = MutedColor };
+        _txtSearch = new TextBox { Width = 200, Location = new Point(658, 7) };
+        _txtSearch.TextChanged += (_, _) => FillGrid();
+
+        _btnResetFilter = new Button
+        {
+            Text = "重置筛选",
+            Location = new Point(866, 6),
+            Size = new Size(88, 27),
+            FlatStyle = FlatStyle.Flat,
+        };
+        _btnResetFilter.Click += OnResetFilter;
+
+        _filterPanel.Controls.AddRange(new Control[]
+        {
+            lblStatus, _cboStatus, lblType, _cboType, lblStartup, _cboStartup,
+            _chkMismatch, lblSearch, _txtSearch, _btnResetFilter,
+        });
+
+        // ---- 结果表格 ----
+        _grid = new DataGridView
+        {
+            Dock = DockStyle.Fill,
+            ReadOnly = true,
+            AllowUserToAddRows = false,
+            AllowUserToDeleteRows = false,
+            AllowUserToResizeRows = false,
+            RowHeadersVisible = false,
+            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            MultiSelect = false,
+            AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill,
+            BackgroundColor = Color.White,
+            BorderStyle = BorderStyle.None,
+            GridColor = Color.FromArgb(238, 240, 243),
+            EnableHeadersVisualStyles = false,
+            RowTemplate = { Height = 26 },
+        };
+        _grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(249, 250, 251);
+        _grid.ColumnHeadersDefaultCellStyle.ForeColor = Color.FromArgb(55, 65, 81);
+        _grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = Color.FromArgb(249, 250, 251);
+        _grid.ColumnHeadersDefaultCellStyle.Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold);
+        _grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        _grid.ColumnHeadersHeight = 32;
+        _grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(250, 251, 252);
+        _grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(219, 234, 254);
+        _grid.DefaultCellStyle.SelectionForeColor = Color.Black;
+
+        _grid.Columns.Add("colName", "DLL 名称");
+        _grid.Columns.Add("colPath", "完整路径");
+        _grid.Columns.Add("colFound", "找到");
+        _grid.Columns.Add("colSystem", "系统组件");
+        _grid.Columns.Add("colArch", "架构");
+        _grid.Columns.Add("colLevel", "层级");
+        _grid.Columns.Add("colStatus", "状态/备注");
+        _grid.Columns[0].FillWeight = 18;
+        _grid.Columns[1].FillWeight = 42;
+        _grid.Columns[2].FillWeight = 6;
+        _grid.Columns[3].FillWeight = 8;
+        _grid.Columns[4].FillWeight = 9;
+        _grid.Columns[5].FillWeight = 5;
+        _grid.Columns[6].FillWeight = 17;
+        _grid.CellFormatting += OnCellFormatting;
+        _grid.CellDoubleClick += OnGridDoubleClick;
+        _grid.ColumnHeaderMouseClick += OnHeaderSort;   // 点击表头排序
+        _grid.AllowDrop = true;
+        _grid.DragEnter += OnFormDragEnter;
+        _grid.DragLeave += OnFormDragLeave;
+        _grid.DragDrop += OnFormDragDrop;
+
+        var ctx = new ContextMenuStrip();
+        ctx.Items.Add("打开所在文件夹", null, (_, _) => OpenRowFolder());
+        ctx.Items.Add("复制完整路径", null, (_, _) => CopyRowInfo(d => d.FullPath));
+        ctx.Items.Add("复制 DLL 名称", null, (_, _) => CopyRowInfo(d => d.Name));
+        ctx.Items.Add(new ToolStripSeparator());
+        var ignoreItem = new ToolStripMenuItem("标记为可忽略 (运行时按需加载, 不再提示)");
+        ignoreItem.Click += (_, _) => IgnoreSelectedMissing();
+        ctx.Items.Add(ignoreItem);
+        var unignoreItem = new ToolStripMenuItem("取消忽略");
+        unignoreItem.Click += (_, _) => UnignoreSelectedMissing();
+        ctx.Items.Add(unignoreItem);
+        ctx.Opening += (_, e) =>
+        {
+            var d = SelectedDll;
+            bool isMissing = d is { Found: false, KnownConditional: false };
+            string key = d == null ? "" : SystemInfo.NormalizeName(d.Name);
+            ignoreItem.Enabled = isMissing && !_ignoredMissing.Contains(key);
+            unignoreItem.Enabled = isMissing && _ignoredMissing.Contains(key);
+        };
+        _grid.ContextMenuStrip = ctx;
+
+        // ---- 导出面板 ----
+        var exportPanel = new Panel { Dock = DockStyle.Bottom, Height = 78, BackColor = Color.White };
+        exportPanel.Paint += (s, e) =>
+            e.Graphics.DrawLine(new Pen(Color.FromArgb(229, 231, 235)), 0, 0, exportPanel.Width, 0);
+
+        var lblExport = new Label
+        {
+            Text = "导出文件夹:",
+            AutoSize = true,
+            Location = new Point(16, 14),
+            ForeColor = Color.FromArgb(55, 65, 81),
+        };
+        _txtExportDir = new TextBox { Width = 440, Location = new Point(100, 10) };
+        var btnBrowseDir = new Button
+        {
+            Text = "浏览...",
+            Location = new Point(546, 9),
+            Size = new Size(72, 27),
+            FlatStyle = FlatStyle.Flat,
+        };
+        btnBrowseDir.Click += OnBrowseExportDir;
+
+        _chkExcludeSystem = new CheckBox
+        {
+            Text = "排除系统 DLL",
+            Checked = true,
+            AutoSize = true,
+            Location = new Point(632, 13),
+        };
+        _chkCopyExe = new CheckBox
+        {
+            Text = "同时复制主程序",
+            Checked = true,
+            AutoSize = true,
+            Location = new Point(756, 13),
+            ForeColor = Color.FromArgb(55, 65, 81),
+        };
+        _chkMinimal = new CheckBox
+        {
+            Text = "最小集 (仅携带非系统 DLL, 目标机器免装运行库)",
+            Checked = true,
+            AutoSize = true,
+            Location = new Point(460, 46),
+            ForeColor = Color.FromArgb(55, 65, 81),
+        };
+
+        _btnExport = new Button
+        {
+            Text = "导出 DLL 并生成清单",
+            Size = new Size(180, 32),
+            Location = new Point(16, 40),
+            Enabled = false,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = AccentColor,
+            ForeColor = Color.White,
+        };
+        _btnExport.FlatAppearance.BorderSize = 0;
+        _btnExport.Click += OnExport;
+        _btnOpenDir = new Button
+        {
+            Text = "打开导出目录",
+            Size = new Size(120, 32),
+            Location = new Point(204, 40),
+            Enabled = false,
+            FlatStyle = FlatStyle.Flat,
+        };
+        _btnOpenDir.Click += (_, _) => OpenInExplorer(_lastExportDir);
+        _btnManifestOnly = new Button
+        {
+            Text = "仅生成清单",
+            Size = new Size(110, 32),
+            Location = new Point(332, 40),
+            Enabled = false,
+            FlatStyle = FlatStyle.Flat,
+        };
+        _btnManifestOnly.Click += OnManifestOnly;
+
+        exportPanel.Controls.AddRange(new Control[]
+        {
+            lblExport, _txtExportDir, btnBrowseDir, _chkExcludeSystem, _chkCopyExe, _chkMinimal,
+            _btnExport, _btnOpenDir, _btnManifestOnly,
+        });
+
+        // ---- 状态栏 ----
+        var status = new StatusStrip { SizingGrip = false, BackColor = Color.White };
+        _statusLabel = new ToolStripStatusLabel("请选择一个 exe 文件后开始分析")
+        {
+            Spring = true,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = MutedColor,
+        };
+        _progress = new ToolStripProgressBar { Visible = false, Width = 160 };
+        _btnCancel = new ToolStripStatusLabel("取消") { ForeColor = DangerColor, Visible = false, IsLink = true };
+        _btnCancel.Click += (_, _) => _ctSource?.Cancel();
+        status.Items.AddRange(new ToolStripItem[] { _statusLabel, _progress, _btnCancel });
+
+        // 注意 WinForms Dock 装填顺序：先加的占据边缘最内侧
+        Controls.Add(_grid);
+        Controls.Add(_filterPanel);
+        Controls.Add(_summaryPanel);
+        Controls.Add(_dropZone);
+        Controls.Add(header);
+        Controls.Add(exportPanel);
+        Controls.Add(status);
+
+        LoadSettings();
+        FormClosing += (_, _) => { _ctSource?.Cancel(); SaveSettings(); };
+    }
+
+    private void DrawDropZoneBorder(object? sender, PaintEventArgs e)
+    {
+        bool hot = _dropZone.BackColor == DropZoneHot;
+        using var pen = new Pen(hot ? AccentColor : Color.FromArgb(191, 219, 254), hot ? 2F : 1.5F);
+        pen.DashStyle = hot
+            ? System.Drawing.Drawing2D.DashStyle.Solid
+            : System.Drawing.Drawing2D.DashStyle.Dash;
+        e.Graphics.DrawRectangle(pen, 1, 1, _dropZone.Width - 3, _dropZone.Height - 3);
+    }
+
+    // ================= 拖拽支持 =================
+
+    private void OnFormDragEnter(object? sender, DragEventArgs e)
+    {
+        if (_busy) { e.Effect = DragDropEffects.None; return; }
+        if (e.Data?.GetDataPresent(DataFormats.FileDrop) == true)
+        {
+            e.Effect = DragDropEffects.Copy;
+            _dropZone.BackColor = DropZoneHot;
+            _lblDropTitle.Text = "松开鼠标开始分析";
+            _dropZone.Invalidate();
+        }
+        else
+        {
+            e.Effect = DragDropEffects.None;
+        }
+    }
+
+    private void OnFormDragLeave(object? sender, EventArgs e)
+    {
+        ResetDropZone();
+    }
+
+    private void OnFormDragDrop(object? sender, DragEventArgs e)
+    {
+        ResetDropZone();
+        if (_busy) return;
+        if (e.Data?.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
+
+        if (files.Length > 1)
+            SetStatus($"一次只分析一个文件，已取第一个: {Path.GetFileName(files[0])}", MutedColor);
+
+        string file = files[0];
+        string ext = Path.GetExtension(file).ToLowerInvariant();
+
+        if (ext == ".lnk")
+        {
+            MessageBox.Show(this, "不支持快捷方式文件，请直接拖拽实际的 exe 文件。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (ext is not (".exe" or ".dll"))
+        {
+            MessageBox.Show(this, $"「{Path.GetFileName(file)}」不是 exe/dll 文件，无法分析。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        AnalyzeInternal(file);
+    }
+
+    private void ResetDropZone()
+    {
+        _dropZone.BackColor = DropZoneIdle;
+        _lblDropTitle.Text = string.IsNullOrEmpty(_exePath)
+            ? "将 EXE 文件拖拽到窗口任意位置，或点击此处选择"
+            : "将 EXE 文件拖拽到窗口任意位置，或点击此处更换";
+        _dropZone.Invalidate();
+    }
+
+    private void UpdateDropZoneTarget()
+    {
+        _lblDropTarget.Text = _exePath;
+        _lblDropTitle.Text = "将 EXE 文件拖拽到窗口任意位置，或点击此处更换";
+    }
+
+    // ================= 文件选择 / 分析 =================
+
+    private void OnBrowseExe(object? sender, EventArgs e)
+    {
+        if (_busy) return;
+        using var dlg = new OpenFileDialog
+        {
+            Title = "选择要分析的 EXE 文件",
+            Filter = "可执行文件 (*.exe)|*.exe|动态库 (*.dll)|*.dll|所有文件 (*.*)|*.*",
+            CheckFileExists = true,
+        };
+        if (!string.IsNullOrWhiteSpace(_exePath))
+        {
+            try { dlg.InitialDirectory = Path.GetDirectoryName(_exePath); } catch { }
+        }
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            AnalyzeInternal(dlg.FileName);
+    }
+
+    private void OnAnalyze(object? sender, EventArgs e)
+    {
+        if (!string.IsNullOrEmpty(_exePath)) AnalyzeInternal(_exePath);
+    }
+
+    private async void AnalyzeInternal(string path)
+    {
+        if (_busy)
+        {
+            MessageBox.Show(this, "正在分析中，请等待完成或点击状态栏「取消」。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        // ---- 前置路径校验（同步快速失败）----
+        path = path.Trim().Trim('"');
+        if (path.Length == 0)
+        {
+            ShowError("路径为空。", "错误");
+            return;
+        }
+        if (!File.Exists(path))
+        {
+            ShowError($"文件不存在:\n{path}", "错误");
+            return;
+        }
+        string full;
+        try { full = Path.GetFullPath(path); }
+        catch (Exception ex)
+        {
+            ShowError($"路径非法: {ex.Message}", "错误");
+            return;
+        }
+        if (Path.GetExtension(full).ToLowerInvariant() is not (".exe" or ".dll"))
+        {
+            ShowError("请选择 .exe 可执行文件（也支持直接分析 .dll）。", "提示");
+            return;
+        }
+
+        var pe = PeParser.Parse(full);
+        if (pe.Error != null)
+        {
+            ShowError($"无法解析该文件:\n{pe.Error}", "解析失败");
+            SetStatus($"解析失败: {pe.Error}", DangerColor);
+            return;
+        }
+        if (pe.Arch == PeArch.Unknown && pe.ImportDlls.Count == 0 && pe.DelayImportDlls.Count == 0)
+        {
+            ShowError("该文件没有任何导入信息，可能不是可执行文件。", "解析失败");
+            return;
+        }
+
+        // ---- 异步执行递归解析 ----
+        _exePath = full;
+        _exePe = pe;
+        UpdateDropZoneTarget();
+        Text = $"DllTrace - {Path.GetFileName(full)}";   // 标题栏跟随分析对象
+        SetBusy(true, "正在分析依赖...");
+
+        _ctSource = new CancellationTokenSource();
+        var ct = _ctSource.Token;
+        var progress = new Progress<ResolveProgress>(p =>
+            SetStatus($"正在解析: {p.CurrentName}  (已解析 {p.Resolved}, 队列 {p.Queued})", AccentColor));
+
+        try
+        {
+            var resolver = new DependencyResolver(full, pe);
+            var (dlls, _) = await Task.Run(() => resolver.Analyze(full, pe, progress, ct), ct);
+
+            _results = dlls;
+            _summaryPanel.Visible = true;
+            _filterPanel.Visible = true;
+            FillSummary();
+            FillGrid();
+
+            int found = dlls.Count(d => d.Found);
+            int missing = dlls.Count(IsEffectiveMissing);
+            int conditional = dlls.Count(IsAutoConditional);
+            int mismatch = dlls.Count(d => d.ArchMismatch);
+            int startup = dlls.Count(d => d.Found && !d.IsSystem && d.RequiredAtStartup);
+            SetStatus($"依赖总数 {dlls.Count} | 已找到 {found} | 缺失 {missing}" +
+                      (conditional > 0 ? $" | 按需组件 {conditional}" : "") +
+                      (mismatch > 0 ? $" | 架构不匹配 {mismatch}" : "") +
+                      $" | 启动必需非系统 DLL {startup} 个" +
+                      (_chkMinimal.Checked ? " (最小集导出已开启)" : ""),
+                      missing > 0 ? DangerColor : OkColor);
+
+            // 导出目录默认值：exe 旁的 "名称_DLLs"（仅当为空时）
+            if (_txtExportDir.Text.Trim().Length == 0)
+            {
+                try
+                {
+                    _txtExportDir.Text = Path.Combine(
+                        Path.GetDirectoryName(full) ?? "",
+                        Path.GetFileNameWithoutExtension(full) + "_DLLs");
+                }
+                catch { }
+            }
+            _btnExport.Enabled = dlls.Count > 0;
+
+            if (pe.Arch == PeArch.Unknown)
+                MessageBox.Show(this, "警告: 未能识别主程序架构，架构一致性检查不可用。", "提示",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("分析已取消。", MutedColor);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            ShowError("读取被拒绝: 权限不足。\n请以管理员身份运行本工具，或检查文件 ACL。", "错误");
+            SetStatus("分析失败: 权限不足", DangerColor);
+        }
+        catch (IOException ex)
+        {
+            ShowError($"读取失败 (文件可能被占用):\n{ex.Message}", "错误");
+            SetStatus("分析失败: IO 错误", DangerColor);
+        }
+        catch (Exception ex)
+        {
+            ShowError($"分析过程发生未预期异常:\n{ex}", "错误");
+            SetStatus("分析失败", DangerColor);
+        }
+        finally
+        {
+            SetBusy(false);
+            ResetDropZone();
+        }
+    }
+
+    // ================= 摘要与表格 =================
+
+    /// <summary>当前筛选命中的条目 (与结果表格同一口径)。</summary>
+    private List<DllInfo> FilteredView() => ApplyFilter().ToList();
+
+    private void FillSummary()
+    {
+        // 卡片取值 lambda 直接读 FilteredView() (当前筛选命中的条目) 实时计算:
+        // 1) 不能闭包本次调用的局部变量 —— _chips 只在首次创建,
+        //    闭包局部变量会导致第二次及以后的分析仍显示第一次的数字 (统计冻结 bug);
+        // 2) 不能直接读 _results —— 统计卡片要与筛选联动, 筛选后显示命中条数而非总依赖数。
+        if (_chips.Count == 0)
+        {
+            var defs = new (string Caption, Func<int> Value, Color Hot)[]
+            {
+                ("依赖总数",   () => FilteredView().Count,                             AccentColor),
+                ("已找到",     () => FilteredView().Count(d => d.Found),               OkColor),
+                ("缺失",       () => FilteredView().Count(IsEffectiveMissing),         DangerColor),
+                ("已忽略",     () => FilteredView().Count(IsIgnoredMissing),           MutedColor),
+                ("按需组件",   () => FilteredView().Count(IsAutoConditional),          MutedColor),
+                ("系统组件",   () => FilteredView().Count(d => d.Found && d.IsSystem), MutedColor),
+                ("架构不匹配", () => FilteredView().Count(d => d.ArchMismatch),        WarnColor),
+            };
+            foreach (var def in defs)
+            {
+                var chip = new Panel { Width = 110, Height = 38, Margin = new Padding(0, 0, 8, 0), BackColor = Color.White };
+                chip.Paint += (s, e) =>
+                {
+                    using var pen = new Pen(Color.FromArgb(229, 231, 235));
+                    e.Graphics.DrawRectangle(pen, 0, 0, chip.Width - 1, chip.Height - 1);
+                };
+                var num = new Label
+                {
+                    Font = new Font("Microsoft YaHei UI", 11F, FontStyle.Bold),
+                    AutoSize = true,
+                    Location = new Point(10, 1),
+                };
+                chip.Controls.Add(num);
+                chip.Controls.Add(new Label
+                {
+                    Font = new Font("Microsoft YaHei UI", 7.8F),
+                    AutoSize = true,
+                    Location = new Point(10, 21),
+                    ForeColor = MutedColor,
+                    Text = def.Caption,
+                });
+                _summaryPanel.Controls.Add(chip);
+                _chips.Add((num, def.Value, def.Hot));
+            }
+        }
+
+        foreach (var (num, value, hot) in _chips)
+        {
+            num.Text = value().ToString();
+            num.ForeColor = hot;
+        }
+    }
+
+    private void FillGrid()
+    {
+        if (_results.Count == 0 || IsDisposed) return;
+        var view = ApplyFilter().ToList();
+        _grid.SuspendLayout();
+        _grid.Rows.Clear();
+        foreach (var d in view)
+        {
+            string archText = d.IsApiSet ? "-" : PeParser.ArchToString(d.Arch);
+            string status = BuildStatus(d);
+            int rowIdx = _grid.Rows.Add(d.Name, d.FullPath, d.Found, d.IsSystem, archText, d.Level, status);
+            var row = _grid.Rows[rowIdx];
+            row.Tag = d;
+
+            if (IsIgnoredMissing(d) || IsAutoConditional(d))
+                row.DefaultCellStyle.ForeColor = MutedColor;
+            else if (!d.Found)
+                row.DefaultCellStyle.ForeColor = DangerColor;
+            else if (d.ArchMismatch)
+                row.DefaultCellStyle.ForeColor = WarnColor;
+            else if (d.IsSystem)
+                row.DefaultCellStyle.ForeColor = Color.FromArgb(96, 96, 96);
+        }
+        _grid.ResumeLayout();
+
+        // 统计卡片与筛选联动: 每次筛选变化 (FillGrid 由各筛选控件事件触发) 同步刷新卡片数字
+        FillSummary();
+
+        // 表头排序指示符
+        foreach (DataGridViewColumn col in _grid.Columns)
+        {
+            col.HeaderCell.SortGlyphDirection =
+                col.Name == _sortColumn ? (_sortAsc ? SortOrder.Ascending : SortOrder.Descending) : SortOrder.None;
+        }
+
+        // 导出按钮跟随筛选结果: 空结果不可导出
+        _btnExport.Enabled = view.Count > 0 && !_busy;
+        _btnExport.Text = view.Count > 0
+            ? $"导出筛选结果 ({view.Count})"
+            : "导出筛选结果 (0 条)";
+        _btnManifestOnly.Enabled = view.Count > 0 && !_busy;
+
+        int missing = _results.Count(IsEffectiveMissing);
+        int ignored = _results.Count(IsIgnoredMissing);
+        int conditional = _results.Count(IsAutoConditional);
+        var extra = new List<string>();
+        if (ignored > 0) extra.Add($"已忽略 {ignored}");
+        if (conditional > 0) extra.Add($"按需组件 {conditional}");
+        SetStatus($"显示 {view.Count} / 共 {_results.Count} 条 | 有效缺失 {missing}" +
+                  (extra.Count > 0 ? $" ({string.Join(", ", extra)})" : ""), MutedColor);
+    }
+
+    /// <summary>缺失、未被用户忽略、且不属于内置按需组件知识库的 DLL 才视为"有效缺失"。</summary>
+    private bool IsEffectiveMissing(DllInfo d) =>
+        !d.Found && !d.KnownConditional && !_ignoredMissing.Contains(SystemInfo.NormalizeName(d.Name));
+
+    private bool IsIgnoredMissing(DllInfo d) =>
+        !d.Found && !d.KnownConditional && _ignoredMissing.Contains(SystemInfo.NormalizeName(d.Name));
+
+    /// <summary>命中内置知识库的"运行时按需加载"组件 (自动归类, 不计入缺失, 无需用户手动忽略)。</summary>
+    private bool IsAutoConditional(DllInfo d) => !d.Found && d.KnownConditional;
+
+    private void OnHeaderSort(object? sender, DataGridViewCellMouseEventArgs e)
+    {
+        if (e.ColumnIndex < 0 || e.ColumnIndex >= _grid.Columns.Count) return;
+        string col = _grid.Columns[e.ColumnIndex].Name;
+        if (_sortColumn == col)
+        {
+            if (_sortAsc) _sortAsc = false;               // 升 -> 降
+            else { _sortColumn = null; _sortAsc = true; } // 降 -> 取消
+        }
+        else
+        {
+            _sortColumn = col; _sortAsc = true;
+        }
+        FillGrid();
+    }
+
+    private IEnumerable<DllInfo> ApplyFilter()
+    {
+        IEnumerable<DllInfo> q = _results;
+        q = _cboStatus.SelectedIndex switch
+        {
+            1 => q.Where(d => d.Found),
+            2 => q.Where(d => !d.Found && !d.KnownConditional),
+            3 => q.Where(d => d.KnownConditional),
+            _ => q,
+        };
+        q = _cboType.SelectedIndex switch
+        {
+            1 => q.Where(d => d.IsSystem),
+            2 => q.Where(d => d.Found && !d.IsSystem),
+            3 => q.Where(d => d.IsApiSet),
+            _ => q,
+        };
+        // 启动性: 仅启动必需 = 沿静态导入边可达; 仅延迟加载 = 只经延迟加载链到达
+        q = _cboStartup.SelectedIndex switch
+        {
+            1 => q.Where(d => d.RequiredAtStartup),
+            2 => q.Where(d => !d.RequiredAtStartup),
+            _ => q,
+        };
+        if (_chkMismatch.Checked)
+            q = q.Where(d => d.ArchMismatch);
+        string kw = _txtSearch.Text.Trim();
+        if (kw.Length > 0)
+            q = q.Where(d => d.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)
+                          || d.FullPath.Contains(kw, StringComparison.OrdinalIgnoreCase));
+
+        var list = q.OrderBy(d => d.Level)
+                    .ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+        if (_sortColumn != null)
+        {
+            Comparison<DllInfo> cmp = _sortColumn switch
+            {
+                "colName"   => (a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase),
+                "colPath"   => (a, b) => string.Compare(a.FullPath, b.FullPath, StringComparison.OrdinalIgnoreCase),
+                "colFound"  => (a, b) => a.Found.CompareTo(b.Found),
+                "colSystem" => (a, b) => a.IsSystem.CompareTo(b.IsSystem),
+                "colArch"   => (a, b) => a.Arch.CompareTo(b.Arch),
+                "colLevel"  => (a, b) => a.Level.CompareTo(b.Level),
+                "colStatus" => (a, b) => string.Compare(BuildStatus(a), BuildStatus(b), StringComparison.OrdinalIgnoreCase),
+                _           => (a, b) => 0,
+            };
+            list.Sort(cmp);
+            if (!_sortAsc) list.Reverse();
+        }
+        return list;
+    }
+
+    /// <summary>当前筛选条件的可读描述（用于清单/状态栏）。</summary>
+    private string FilterDescription()
+    {
+        var parts = new List<string>();
+        parts.Add(_cboStatus.SelectedIndex switch
+        {
+            1 => "状态=已找到",
+            2 => "状态=缺失",
+            _ => "状态=全部",
+        });
+        parts.Add(_cboType.SelectedIndex switch
+        {
+            1 => "类型=系统组件",
+            2 => "类型=应用/第三方",
+            3 => "类型=API Set",
+            _ => "类型=全部",
+        });
+        parts.Add(_cboStartup.SelectedIndex switch
+        {
+            1 => "启动=启动必需",
+            2 => "启动=仅延迟加载",
+            _ => "启动=全部",
+        });
+        if (_chkMismatch.Checked) parts.Add("仅架构不匹配");
+        string kw = _txtSearch.Text.Trim();
+        if (kw.Length > 0) parts.Add($"关键词\"{kw}\"");
+        return string.Join(", ", parts);
+    }
+
+    private void OnResetFilter(object? sender, EventArgs e)
+    {
+        _cboStatus.SelectedIndex = 0;
+        _cboType.SelectedIndex = 0;
+        _cboStartup.SelectedIndex = 0;
+        _chkMismatch.Checked = false;
+        _txtSearch.Text = "";
+        SetStatus("筛选已重置。", MutedColor);
+    }
+
+    private void IgnoreSelectedMissing()
+    {
+        var d = SelectedDll;
+        if (d == null || d.Found) return;
+        string key = SystemInfo.NormalizeName(d.Name);
+        if (!_ignoredMissing.Add(key)) return;
+        SaveSettings();
+        FillSummary();
+        FillGrid();
+        SetStatus($"已忽略 {d.Name}: 该 DLL 视为运行时按需加载, 不再计入缺失与警告 (清单中仍会记录)。", OkColor);
+    }
+
+    private void UnignoreSelectedMissing()
+    {
+        var d = SelectedDll;
+        if (d == null || d.Found) return;
+        string key = SystemInfo.NormalizeName(d.Name);
+        if (!_ignoredMissing.Remove(key)) return;
+        SaveSettings();
+        FillSummary();
+        FillGrid();
+        SetStatus($"已取消忽略 {d.Name}: 恢复计入缺失统计与导出警告。", MutedColor);
+    }
+
+    private string BuildStatus(DllInfo d)
+    {
+        if (!d.Found)
+        {
+            if (d.KnownConditional) return "按需加载组件 (Windows 运行时按需提供)";
+            if (IsIgnoredMissing(d)) return "缺失 (已忽略: 运行时按需加载)";
+            return d.IsSystem ? "KnownDLL (未定位文件)" : "缺失";
+        }
+        var parts = new List<string>();
+        if (d.IsApiSet) parts.Add("API Set 虚拟 DLL");
+        if (d.DelayLoaded) parts.Add("延迟加载");
+        if (d.ArchMismatch) parts.Add($"架构不匹配 ({PeParser.ArchToString(d.Arch)})");
+        if (d.Error != null) parts.Add(d.Error);
+        if (parts.Count == 0)
+            parts.Add(d.Level == 0 ? "直接依赖" : "间接依赖");
+        return string.Join(" | ", parts);
+    }
+
+    private void OnCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
+    {
+        if (e.RowIndex < 0) return;
+        if (e.ColumnIndex == 2 && e.Value is bool b)
+        {
+            e.Value = b ? "√" : "×";
+            e.FormattingApplied = true;
+        }
+        else if (e.ColumnIndex == 3 && e.Value is bool sys)
+        {
+            e.Value = sys ? "是" : "否";
+            e.FormattingApplied = true;
+        }
+    }
+
+    private DllInfo? SelectedDll =>
+        _grid.SelectedRows.Count > 0 ? _grid.SelectedRows[0].Tag as DllInfo : null;
+
+    private void OnGridDoubleClick(object? sender, DataGridViewCellEventArgs e)
+    {
+        if (e.RowIndex >= 0) OpenRowFolder();
+    }
+
+    private void OpenRowFolder()
+    {
+        var d = SelectedDll;
+        if (d == null) return;
+        if (!string.IsNullOrEmpty(d.FullPath) && File.Exists(d.FullPath))
+            OpenInExplorer(d.FullPath, selectFile: true);
+        else
+            SetStatus($"{d.Name}: 没有可打开的文件路径", MutedColor);
+    }
+
+    private void CopyRowInfo(Func<DllInfo, string> selector)
+    {
+        var d = SelectedDll;
+        if (d == null) return;
+        string text = selector(d);
+        if (!string.IsNullOrEmpty(text))
+        {
+            try { Clipboard.SetText(text); SetStatus($"已复制: {text}", MutedColor); } catch { }
+        }
+    }
+
+    private static void OpenInExplorer(string path, bool selectFile = false)
+    {
+        try
+        {
+            if (selectFile && File.Exists(path))
+                System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+            else if (Directory.Exists(path))
+                System.Diagnostics.Process.Start("explorer.exe", path);
+        }
+        catch { /* 打开失败静默 */ }
+    }
+
+    // ================= 导出 =================
+
+    private void OnBrowseExportDir(object? sender, EventArgs e)
+    {
+        using var dlg = new FolderBrowserDialog
+        {
+            Description = "选择 DLL 导出目标文件夹",
+            ShowNewFolderButton = true,
+        };
+        string cur = _txtExportDir.Text.Trim();
+        if (cur.Length > 0 && Directory.Exists(cur))
+            dlg.SelectedPath = cur;
+        else if (!string.IsNullOrEmpty(_exePath))
+        {
+            try { dlg.SelectedPath = Path.GetDirectoryName(_exePath) ?? ""; } catch { }
+        }
+        if (dlg.ShowDialog(this) == DialogResult.OK)
+            _txtExportDir.Text = dlg.SelectedPath;
+    }
+
+    private async void OnExport(object? sender, EventArgs e)
+    {
+        if (_results.Count == 0 || _busy) return;
+
+        // 导出范围 = 当前筛选结果; 空结果直接拦截
+        var view = ApplyFilter().ToList();
+        if (view.Count == 0)
+        {
+            MessageBox.Show(this,
+                "当前筛选结果为空, 没有可导出的依赖。\n请调整筛选条件 (或点击「重置筛选」) 后再导出。",
+                "无法导出", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        string dir = _txtExportDir.Text.Trim().Trim('"');
+        if (dir.Length == 0)
+        {
+            MessageBox.Show(this, "请先选择导出文件夹。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        bool excludeSystem = _chkExcludeSystem.Checked;
+        bool copyExe = _chkCopyExe.Checked;
+        bool minimal = _chkMinimal.Checked;
+
+        SetBusy(true, "正在导出...");
+        _ctSource = new CancellationTokenSource();
+        var ct = _ctSource.Token;
+        var progress = new Progress<string>(msg => SetStatus($"正在复制: {msg}", AccentColor));
+        bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
+                         || _cboStartup.SelectedIndex != 0 || _chkMismatch.Checked
+                         || _txtSearch.Text.Trim().Length > 0;
+        string scope = filterActive
+            ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
+            : "全部分析结果";
+
+        try
+        {
+            var (records, fatal, complete) = await Task.Run(() =>
+                DllExporter.Export(view, dir, excludeSystem, copyExe ? _exePath : null, progress, ct, minimal, _ignoredMissing), ct);
+
+            if (fatal != null)
+            {
+                MessageBox.Show(this, fatal, "导出失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                SetStatus("导出失败", DangerColor);
+                return;
+            }
+
+            _lastExportDir = dir;
+            _btnOpenDir.Enabled = true;
+
+            string manifestPath = Path.Combine(dir, "manifest.txt");
+            var (ok, err) = ManifestWriter.Write(manifestPath, _exePath, _exePe!.Arch, view,
+                records, dir, excludeSystem, copyExe, complete, scope, _ignoredMissing, minimal);
+
+            int copied = records.Count(r => r.Outcome is CopyOutcome.Success or CopyOutcome.Overwritten);
+            int skipped = records.Count(r => r.Outcome is CopyOutcome.SkippedSystem or CopyOutcome.SkippedApiSet
+                                          or CopyOutcome.SkippedSamePath or CopyOutcome.SkippedMinimal
+                                          or CopyOutcome.SkippedIgnored);
+            int failed = records.Count(r => r.Outcome is CopyOutcome.Failed or CopyOutcome.SourceMissing);
+
+            string integrity = minimal
+                ? (complete ? "完整性: 启动必需依赖已就位" : "完整性: 启动必需依赖有缺项 (详见清单)")
+                : (complete ? "完整性: 通过" : "完整性: 有缺项 (详见清单)");
+            SetStatus($"导出完成: 复制 {copied}, 跳过 {skipped}, 失败 {failed} | {integrity}" +
+                      (ok ? $" | 清单: {manifestPath}" : " | 清单生成失败!"),
+                      failed > 0 ? WarnColor : OkColor);
+
+            if (!ok)
+                MessageBox.Show(this, err, "清单生成失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
+            var failList = records.Where(r => r.Outcome is CopyOutcome.Failed or CopyOutcome.SourceMissing).ToList();
+            var missing = view.Where(d => IsEffectiveMissing(d) && !d.IsSystem).ToList();
+
+            if (failList.Count > 0 || !complete || missing.Count > 0)
+            {
+                var lines = new List<string>();
+                if (failList.Count > 0)
+                {
+                    lines.Add($"有 {failList.Count} 个文件复制失败:");
+                    lines.AddRange(failList.Take(8).Select(f => $"  • {f.Dll.Name}: {f.Detail}"));
+                    if (failList.Count > 8) lines.Add($"  ... 共 {failList.Count} 条, 详见 manifest.txt");
+                }
+                if (!complete)
+                    lines.Add("导出目录尚不完整: 存在未就位的非系统依赖 (详见清单 [完整性校验])。");
+                if (missing.Count > 0)
+                {
+                    lines.Add($"分析发现 {missing.Count} 个非系统 DLL 缺失, 主程序在缺少它们的机器上运行会报错:");
+                    lines.AddRange(missing.Take(6).Select(d => $"  • {d.Name} (被 {d.RequestedBy} 引用)"));
+                    if (missing.Count > 6) lines.Add($"  ... 共 {missing.Count} 个");
+                }
+                MessageBox.Show(this, string.Join("\n", lines), "导出结果 (有警告)",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                string minimalNote = minimal
+                    ? "最小集模式: 系统组件未复制 (目标 Windows 自带), 程序所需的全部非系统依赖 (含 VC++/MFC 运行库与延迟加载依赖) 已就位。\n"
+                    : "";
+                MessageBox.Show(this,
+                    $"导出完成!\n导出范围: {scope}\n复制 {copied} 个, 跳过 {skipped} 个 (系统 DLL / API Set / 同目录 / 最小集)\n" +
+                    minimalNote +
+                    $"完整性校验通过: 筛选范围内的非系统依赖已就位, 可直接配合主程序加载。\n清单: {manifestPath}",
+                    "导出结果", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus("导出已取消 (已复制的文件保留)。", MutedColor);
+        }
+        catch (Exception ex)
+        {
+            ShowError($"导出发生未预期异常:\n{ex}", "错误");
+            SetStatus("导出失败", DangerColor);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    private void OnManifestOnly(object? sender, EventArgs e)
+    {
+        if (_results.Count == 0 || _busy) return;
+        var view = ApplyFilter().ToList();
+        if (view.Count == 0)
+        {
+            MessageBox.Show(this, "当前筛选结果为空, 没有可写入清单的依赖。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        // 清单保存位置: 优先导出目录, 否则 exe 所在目录
+        string dir = _txtExportDir.Text.Trim().Trim('"');
+        if (dir.Length == 0)
+        {
+            try { dir = Path.GetDirectoryName(_exePath) ?? ""; } catch { }
+        }
+        if (dir.Length == 0 || !Directory.Exists(dir))
+        {
+            MessageBox.Show(this, "请先选择导出文件夹 (或分析一个磁盘上的 exe)。", "提示",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        SetBusy(true, "正在生成清单...");
+        try
+        {
+            string manifestPath = Path.Combine(dir, "manifest.txt");
+            bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
+                             || _cboStartup.SelectedIndex != 0 || _chkMismatch.Checked
+                             || _txtSearch.Text.Trim().Length > 0;
+            string scope = filterActive
+                ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
+                : "全部分析结果";
+            var (ok, err) = ManifestWriter.Write(manifestPath, _exePath, _exePe!.Arch, view,
+                null, null, _chkExcludeSystem.Checked, scopeDescription: scope, ignoredMissing: _ignoredMissing);
+            if (ok)
+            {
+                _btnOpenDir.Enabled = true;
+                SetStatus($"清单已生成: {manifestPath}", OkColor);
+                OpenInExplorer(manifestPath, selectFile: true);
+            }
+            else
+            {
+                ShowError(err ?? "未知错误", "清单生成失败");
+                SetStatus("清单生成失败", DangerColor);
+            }
+        }
+        catch (Exception ex)
+        {
+            ShowError($"生成清单异常:\n{ex}", "错误");
+            SetStatus("清单生成失败", DangerColor);
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    // ================= 通用 =================
+
+    private void ShowError(string message, string title)
+    {
+        MessageBox.Show(this, message, title, MessageBoxButtons.OK, MessageBoxIcon.Error);
+    }
+
+    private void SetStatus(string text, Color color)
+    {
+        // 分析/导出在后台线程运行, 窗体关闭后进度回调仍可能投递 —— 此时静默丢弃
+        if (IsDisposed || Disposing) return;
+        _statusLabel.Text = text;
+        _statusLabel.ForeColor = color;
+    }
+
+    private void SetBusy(bool busy, string? initialStatus = null)
+    {
+        _busy = busy;
+        Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
+        _btnReanalyze.Enabled = !busy && !string.IsNullOrEmpty(_exePath);
+        _btnExport.Enabled = !busy && ApplyFilter().Any();
+        _btnManifestOnly.Enabled = !busy && ApplyFilter().Any();
+        _dropZone.Enabled = !busy;
+        _progress.Visible = busy;
+        if (busy)
+        {
+            _progress.Style = ProgressBarStyle.Marquee;
+            _progress.MarqueeAnimationSpeed = 30;
+            _btnCancel.Visible = true;
+            if (initialStatus != null) SetStatus(initialStatus, AccentColor);
+        }
+        else
+        {
+            _btnCancel.Visible = false;
+            _ctSource?.Dispose();
+            _ctSource = null;
+        }
+    }
+
+    /// <summary>
+    /// 设置文件路径: %APPDATA%\DllTrace\settings.txt。
+    /// 不放 exe 旁边 —— 分发到 Program Files 等只读目录时写入会静默失败。
+    /// </summary>
+    private static string SettingsDir =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DllTrace");
+
+    private static string SettingsFile => Path.Combine(SettingsDir, "settings.txt");
+
+    /// <summary>旧版设置文件位置 (exe 目录), 首次读取时迁移内容。</summary>
+    private static string LegacySettingsFile => Path.Combine(AppContext.BaseDirectory, "dlltrace.settings.txt");
+
+    private void LoadSettings()
+    {
+        try
+        {
+            string? source = null;
+            if (File.Exists(SettingsFile))
+            {
+                source = SettingsFile;
+            }
+            else if (File.Exists(LegacySettingsFile))
+            {
+                source = LegacySettingsFile; // 一次性迁移: 新位置首次保存后旧文件即废弃
+            }
+            if (source == null) return;
+
+            var lines = File.ReadAllLines(source);
+            if (lines.Length > 0 && Directory.Exists(lines[0])) _txtExportDir.Text = lines[0];
+            // 第 2 行起为用户忽略的缺失 DLL (规范化名称)
+            foreach (var line in lines.Skip(1))
+            {
+                string name = line.Trim();
+                if (name.Length > 0) _ignoredMissing.Add(SystemInfo.NormalizeName(name));
+            }
+        }
+        catch { /* 配置损坏不影响使用 */ }
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            string dir = _txtExportDir.Text.Trim();
+            if (dir.Length > 0 && Directory.Exists(dir))
+            {
+                Directory.CreateDirectory(SettingsDir);
+                var lines = new List<string> { dir };
+                lines.AddRange(_ignoredMissing.OrderBy(x => x, StringComparer.Ordinal));
+                File.WriteAllLines(SettingsFile, lines);
+            }
+        }
+        catch { /* 写入失败不影响退出 */ }
+    }
+}
