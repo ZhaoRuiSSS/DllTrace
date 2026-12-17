@@ -33,7 +33,7 @@ public sealed class MainForm : Form
     private ComboBox _cboStatus = null!;
     private ComboBox _cboType = null!;
     private ComboBox _cboStartup = null!;
-    private CheckBox _chkMismatch = null!;
+    private ComboBox _cboArch = null!;
     private ComboBox _cboLevel = null!;
     private TextBox _txtSearch = null!;
     private Button _btnResetFilter = null!;
@@ -193,40 +193,38 @@ public sealed class MainForm : Form
             Visible = false,
         };
         var lblStatus = new Label { Text = "状态:", AutoSize = true, Location = new Point(14, 10), ForeColor = MutedColor };
-        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 88, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
+        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 84, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
         _cboStatus.Items.AddRange(new object[] { "全部", "仅已找到", "仅缺失", "仅按需组件" });
         _cboStatus.SelectedIndex = 0;
         _cboStatus.SelectedIndexChanged += (_, _) => FillGrid();
 
-        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(154, 10), ForeColor = MutedColor };
-        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 100, FlatStyle = FlatStyle.Flat, Location = new Point(196, 7) };
+        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(148, 10), ForeColor = MutedColor };
+        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 96, FlatStyle = FlatStyle.Flat, Location = new Point(190, 7) };
         _cboType.Items.AddRange(new object[] { "全部", "仅系统组件", "仅应用/第三方", "仅 API Set" });
         _cboType.SelectedIndex = 0;
         _cboType.SelectedIndexChanged += (_, _) => FillGrid();
 
-        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(306, 10), ForeColor = MutedColor };
-        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 104, FlatStyle = FlatStyle.Flat, Location = new Point(348, 7) };
+        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(294, 10), ForeColor = MutedColor };
+        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 98, FlatStyle = FlatStyle.Flat, Location = new Point(336, 7) };
         _cboStartup.Items.AddRange(new object[] { "全部", "仅启动必需", "仅延迟加载" });
         _cboStartup.SelectedIndex = 0;
         _cboStartup.SelectedIndexChanged += (_, _) => FillGrid();
 
-        var lblLevel = new Label { Text = "层级:", AutoSize = true, Location = new Point(462, 10), ForeColor = MutedColor };
-        _cboLevel = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 88, FlatStyle = FlatStyle.Flat, Location = new Point(504, 7) };
+        var lblLevel = new Label { Text = "层级:", AutoSize = true, Location = new Point(442, 10), ForeColor = MutedColor };
+        _cboLevel = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 82, FlatStyle = FlatStyle.Flat, Location = new Point(484, 7) };
         _cboLevel.Items.AddRange(new object[] { "全部", "仅直接依赖", "仅间接依赖" });
         _cboLevel.SelectedIndex = 0;
         _cboLevel.SelectedIndexChanged += (_, _) => FillGrid();
 
-        _chkMismatch = new CheckBox
-        {
-            Text = "仅架构不匹配",
-            AutoSize = true,
-            Location = new Point(604, 10),
-        };
-        _chkMismatch.CheckedChanged += (_, _) => FillGrid();
+        var lblArch = new Label { Text = "架构:", AutoSize = true, Location = new Point(574, 10), ForeColor = MutedColor };
+        _cboArch = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 86, FlatStyle = FlatStyle.Flat, Location = new Point(616, 7) };
+        _cboArch.Items.AddRange(new object[] { "全部", "仅架构匹配", "仅架构不匹配" });
+        _cboArch.SelectedIndex = 0;
+        _cboArch.SelectedIndexChanged += (_, _) => FillGrid();
 
         var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(710, 10), ForeColor = MutedColor };
         // 标签"关键词:"约 54px 宽, 输入框 x=766 保证不重叠
-        _txtSearch = new TextBox { Width = 128, Location = new Point(766, 7) };
+        _txtSearch = new TextBox { Width = 122, Location = new Point(768, 7) };
         _txtSearch.TextChanged += (_, _) => FillGrid();
 
         _btnResetFilter = new Button
@@ -241,7 +239,7 @@ public sealed class MainForm : Form
         _filterPanel.Controls.AddRange(new Control[]
         {
             lblStatus, _cboStatus, lblType, _cboType, lblStartup, _cboStartup, lblLevel, _cboLevel,
-            _chkMismatch, lblSearch, _txtSearch, _btnResetFilter,
+            lblArch, _cboArch, lblSearch, _txtSearch, _btnResetFilter,
         });
 
         // ---- 结果表格 ----
@@ -891,8 +889,13 @@ public sealed class MainForm : Form
             2 => q.Where(d => d.Level > 0),
             _ => q,
         };
-        if (_chkMismatch.Checked)
-            q = q.Where(d => d.ArchMismatch);
+        // 架构: 匹配 = 位数与主程序一致; 不匹配 = 位数不一致 (实际运行时无法加载)
+        q = _cboArch.SelectedIndex switch
+        {
+            1 => q.Where(d => d.Found && !d.IsApiSet && !d.ArchMismatch),
+            2 => q.Where(d => d.ArchMismatch),
+            _ => q,
+        };
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0)
             q = q.Where(d => d.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)
@@ -950,7 +953,12 @@ public sealed class MainForm : Form
             2 => "层级=间接依赖",
             _ => "层级=全部",
         });
-        if (_chkMismatch.Checked) parts.Add("仅架构不匹配");
+        parts.Add(_cboArch.SelectedIndex switch
+        {
+            1 => "架构=匹配",
+            2 => "架构=不匹配",
+            _ => "架构=全部",
+        });
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0) parts.Add($"关键词\"{kw}\"");
         return string.Join(", ", parts);
@@ -969,7 +977,7 @@ public sealed class MainForm : Form
         _cboType.SelectedIndex = 0;
         _cboStartup.SelectedIndex = 0;
         _cboLevel.SelectedIndex = 0;
-        _chkMismatch.Checked = false;
+        _cboArch.SelectedIndex = 0;
         _txtSearch.Text = "";
         SetStatus("筛选已重置。", MutedColor);
     }
@@ -1123,8 +1131,8 @@ public sealed class MainForm : Form
         var ct = _ctSource.Token;
         var progress = new Progress<string>(msg => SetStatus($"正在复制: {msg}", AccentColor));
         bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
-                         || _cboStartup.SelectedIndex != 0 || _chkMismatch.Checked
-                         || _txtSearch.Text.Trim().Length > 0;
+                         || _cboStartup.SelectedIndex != 0 || _cboLevel.SelectedIndex != 0
+                         || _cboArch.SelectedIndex != 0 || _txtSearch.Text.Trim().Length > 0;
         string scope = filterActive
             ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
             : "全部分析结果";
@@ -1243,8 +1251,8 @@ public sealed class MainForm : Form
         {
             string manifestPath = Path.Combine(dir, "manifest.txt");
             bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
-                             || _cboStartup.SelectedIndex != 0 || _chkMismatch.Checked
-                             || _txtSearch.Text.Trim().Length > 0;
+                             || _cboStartup.SelectedIndex != 0 || _cboLevel.SelectedIndex != 0
+                             || _cboArch.SelectedIndex != 0 || _txtSearch.Text.Trim().Length > 0;
             string scope = filterActive
                 ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
                 : "全部分析结果";
