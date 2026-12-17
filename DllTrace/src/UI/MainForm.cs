@@ -34,6 +34,7 @@ public sealed class MainForm : Form
     private ComboBox _cboType = null!;
     private ComboBox _cboStartup = null!;
     private CheckBox _chkMismatch = null!;
+    private ComboBox _cboLevel = null!;
     private TextBox _txtSearch = null!;
     private Button _btnResetFilter = null!;
     private DataGridView _grid = null!;
@@ -53,6 +54,8 @@ public sealed class MainForm : Form
     private PeInfo? _exePe;
     private string _exePath = "";
     private List<DllInfo> _results = new();
+    /// <summary>DLL 文件大小缓存 (供导出体积预估使用, 避免反复读磁盘)。</summary>
+    private readonly Dictionary<string, long> _fileSizeCache = new(StringComparer.OrdinalIgnoreCase);
     private CancellationTokenSource? _ctSource;
     private bool _busy;
     private string _lastExportDir = "";
@@ -179,7 +182,7 @@ public sealed class MainForm : Form
             Visible = false,
         };
 
-        // ---- 筛选行: 状态 / 类型 / 启动性 / 架构不匹配 / 关键词, 可组合, 可重置 ----
+        // ---- 筛选行: 状态 / 类型 / 启动性 / 层级 / 架构不匹配 / 关键词, 可组合, 可重置 ----
         _filterPanel = new Panel
         {
             Dock = DockStyle.Top,
@@ -189,39 +192,45 @@ public sealed class MainForm : Form
             Visible = false,
         };
         var lblStatus = new Label { Text = "状态:", AutoSize = true, Location = new Point(14, 10), ForeColor = MutedColor };
-        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 90, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
+        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 88, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
         _cboStatus.Items.AddRange(new object[] { "全部", "仅已找到", "仅缺失", "仅按需组件" });
         _cboStatus.SelectedIndex = 0;
         _cboStatus.SelectedIndexChanged += (_, _) => FillGrid();
 
-        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(158, 10), ForeColor = MutedColor };
-        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 108, FlatStyle = FlatStyle.Flat, Location = new Point(200, 7) };
+        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(154, 10), ForeColor = MutedColor };
+        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 100, FlatStyle = FlatStyle.Flat, Location = new Point(196, 7) };
         _cboType.Items.AddRange(new object[] { "全部", "仅系统组件", "仅应用/第三方", "仅 API Set" });
         _cboType.SelectedIndex = 0;
         _cboType.SelectedIndexChanged += (_, _) => FillGrid();
 
-        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(320, 10), ForeColor = MutedColor };
-        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 112, FlatStyle = FlatStyle.Flat, Location = new Point(362, 7) };
+        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(306, 10), ForeColor = MutedColor };
+        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 104, FlatStyle = FlatStyle.Flat, Location = new Point(348, 7) };
         _cboStartup.Items.AddRange(new object[] { "全部", "仅启动必需", "仅延迟加载" });
         _cboStartup.SelectedIndex = 0;
         _cboStartup.SelectedIndexChanged += (_, _) => FillGrid();
+
+        var lblLevel = new Label { Text = "层级:", AutoSize = true, Location = new Point(462, 10), ForeColor = MutedColor };
+        _cboLevel = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 88, FlatStyle = FlatStyle.Flat, Location = new Point(504, 7) };
+        _cboLevel.Items.AddRange(new object[] { "全部", "仅直接依赖", "仅间接依赖" });
+        _cboLevel.SelectedIndex = 0;
+        _cboLevel.SelectedIndexChanged += (_, _) => FillGrid();
 
         _chkMismatch = new CheckBox
         {
             Text = "仅架构不匹配",
             AutoSize = true,
-            Location = new Point(486, 10),
+            Location = new Point(604, 10),
         };
         _chkMismatch.CheckedChanged += (_, _) => FillGrid();
 
-        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(604, 10), ForeColor = MutedColor };
-        _txtSearch = new TextBox { Width = 200, Location = new Point(658, 7) };
+        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(712, 10), ForeColor = MutedColor };
+        _txtSearch = new TextBox { Width = 138, Location = new Point(756, 7) };
         _txtSearch.TextChanged += (_, _) => FillGrid();
 
         _btnResetFilter = new Button
         {
             Text = "重置筛选",
-            Location = new Point(866, 6),
+            Location = new Point(900, 6),
             Size = new Size(88, 27),
             FlatStyle = FlatStyle.Flat,
         };
@@ -229,7 +238,7 @@ public sealed class MainForm : Form
 
         _filterPanel.Controls.AddRange(new Control[]
         {
-            lblStatus, _cboStatus, lblType, _cboType, lblStartup, _cboStartup,
+            lblStatus, _cboStatus, lblType, _cboType, lblStartup, _cboStartup, lblLevel, _cboLevel,
             _chkMismatch, lblSearch, _txtSearch, _btnResetFilter,
         });
 
@@ -333,6 +342,7 @@ public sealed class MainForm : Form
             AutoSize = true,
             Location = new Point(632, 13),
         };
+        _chkExcludeSystem.CheckedChanged += OnExportOptionChanged;
         _chkCopyExe = new CheckBox
         {
             Text = "同时复制主程序",
@@ -341,6 +351,7 @@ public sealed class MainForm : Form
             Location = new Point(756, 13),
             ForeColor = Color.FromArgb(55, 65, 81),
         };
+        _chkCopyExe.CheckedChanged += OnExportOptionChanged;
         _chkMinimal = new CheckBox
         {
             Text = "最小集 (仅携带非系统 DLL, 目标机器免装运行库)",
@@ -357,6 +368,7 @@ public sealed class MainForm : Form
             Location = new Point(815, 46),
             ForeColor = Color.FromArgb(55, 65, 81),
         };
+        _chkSkipMismatch.CheckedChanged += OnExportOptionChanged;
 
         _btnExport = new Button
         {
@@ -650,6 +662,9 @@ public sealed class MainForm : Form
     /// <summary>当前筛选命中的条目 (与结果表格同一口径)。</summary>
     private List<DllInfo> FilteredView() => ApplyFilter().ToList();
 
+    /// <summary>统计卡片悬停口径说明。</summary>
+    private readonly ToolTip _chipTooltip = new();
+
     private void FillSummary()
     {
         // 卡片取值 lambda 直接读 FilteredView() (当前筛选命中的条目) 实时计算:
@@ -658,15 +673,15 @@ public sealed class MainForm : Form
         // 2) 不能直接读 _results —— 统计卡片要与筛选联动, 筛选后显示命中条数而非总依赖数。
         if (_chips.Count == 0)
         {
-            var defs = new (string Caption, Func<int> Value, Color Hot)[]
+            var defs = new (string Caption, Func<int> Value, Color Hot, string Hint)[]
             {
-                ("依赖总数",   () => FilteredView().Count,                             AccentColor),
-                ("已找到",     () => FilteredView().Count(d => d.Found),               OkColor),
-                ("缺失",       () => FilteredView().Count(IsEffectiveMissing),         DangerColor),
-                ("已忽略",     () => FilteredView().Count(IsIgnoredMissing),           MutedColor),
-                ("按需组件",   () => FilteredView().Count(IsAutoConditional),          MutedColor),
-                ("系统组件",   () => FilteredView().Count(d => d.Found && d.IsSystem), MutedColor),
-                ("架构不匹配", () => FilteredView().Count(d => d.ArchMismatch),        WarnColor),
+                ("依赖总数",   () => FilteredView().Count,                             AccentColor, "当前筛选命中的依赖条数, 与「导出筛选结果」范围一致"),
+                ("已找到",     () => FilteredView().Count(d => d.Found),               OkColor,     "在 exe 目录 / 对应位数系统目录 / PATH 中定位到文件的依赖"),
+                ("缺失",       () => FilteredView().Count(IsEffectiveMissing),         DangerColor, "未定位到文件, 且未被忽略、不属于按需组件 (需重点关注)"),
+                ("已忽略",     () => FilteredView().Count(IsIgnoredMissing),           MutedColor,  "用户手动标记为可忽略的缺失项 (设置文件中持久化)"),
+                ("按需组件",   () => FilteredView().Count(IsAutoConditional),          MutedColor,  "内置知识库识别的 Windows 运行时按需提供组件 (非缺失)"),
+                ("系统组件",   () => FilteredView().Count(d => d.Found && d.IsSystem), MutedColor,  "Windows 原生自带的组件 (后续安装的不算)"),
+                ("架构不匹配", () => FilteredView().Count(d => d.ArchMismatch),        WarnColor,   "位数与主程序不一致, 实际运行时无法加载"),
             };
             foreach (var def in defs)
             {
@@ -693,6 +708,7 @@ public sealed class MainForm : Form
                 });
                 _summaryPanel.Controls.Add(chip);
                 _chips.Add((num, def.Value, def.Hot));
+                _chipTooltip.SetToolTip(chip, def.Hint);
             }
         }
 
@@ -745,15 +761,47 @@ public sealed class MainForm : Form
             : "导出筛选结果 (0 条)";
         _btnManifestOnly.Enabled = view.Count > 0 && !_busy;
 
+        UpdateStatusBar(view);
+    }
+
+    /// <summary>状态栏: 筛选命中 / 有效缺失 / 导出预估 (复制数量与总体积)。</summary>
+    private void UpdateStatusBar(List<DllInfo> view)
+    {
+        if (_results.Count == 0 || IsDisposed) return;
         int missing = _results.Count(IsEffectiveMissing);
         int ignored = _results.Count(IsIgnoredMissing);
         int conditional = _results.Count(IsAutoConditional);
         var extra = new List<string>();
         if (ignored > 0) extra.Add($"已忽略 {ignored}");
         if (conditional > 0) extra.Add($"按需组件 {conditional}");
+
+        // 导出预估: 按当前筛选 + 导出选项, 预计复制的数量与总体积 (口径与 DllExporter 一致)
+        bool exclSys = _chkExcludeSystem.Checked, mini = _chkMinimal.Checked, skipM = _chkSkipMismatch.Checked;
+        int willCopy = 0, willSkip = 0; long totalBytes = 0;
+        foreach (var d in view)
+        {
+            if (!d.Found || ((exclSys || mini) && d.IsSystem) || d.IsApiSet || (skipM && d.ArchMismatch))
+            {
+                willSkip++;
+                continue;
+            }
+            willCopy++;
+            if (!_fileSizeCache.TryGetValue(d.FullPath, out long len))
+            {
+                try { len = new FileInfo(d.FullPath).Length; } catch { len = 0; }
+                _fileSizeCache[d.FullPath] = len;
+            }
+            totalBytes += len;
+        }
+
         SetStatus($"显示 {view.Count} / 共 {_results.Count} 条 | 有效缺失 {missing}" +
-                  (extra.Count > 0 ? $" ({string.Join(", ", extra)})" : ""), MutedColor);
+                  (extra.Count > 0 ? $" ({string.Join(", ", extra)})" : "") +
+                  $" | 导出预估: 复制 {willCopy} 个 ({FormatSize(totalBytes)}), 跳过 {willSkip} 个", MutedColor);
     }
+
+    private static string FormatSize(long bytes) =>
+        bytes >= 1L << 20 ? $"{bytes / 1048576.0:0.#} MB" :
+        bytes >= 1L << 10 ? $"{bytes / 1024.0:0.#} KB" : $"{bytes} B";
 
     /// <summary>缺失、未被用户忽略、且不属于内置按需组件知识库的 DLL 才视为"有效缺失"。</summary>
     private bool IsEffectiveMissing(DllInfo d) =>
@@ -805,12 +853,20 @@ public sealed class MainForm : Form
             2 => q.Where(d => !d.RequiredAtStartup),
             _ => q,
         };
+        // 层级: 直接依赖 = exe 的导入表直接引用 (Level 0), 间接依赖 = 经依赖链引入
+        q = _cboLevel.SelectedIndex switch
+        {
+            1 => q.Where(d => d.Level == 0),
+            2 => q.Where(d => d.Level > 0),
+            _ => q,
+        };
         if (_chkMismatch.Checked)
             q = q.Where(d => d.ArchMismatch);
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0)
             q = q.Where(d => d.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)
-                          || d.FullPath.Contains(kw, StringComparison.OrdinalIgnoreCase));
+                          || d.FullPath.Contains(kw, StringComparison.OrdinalIgnoreCase)
+                          || d.RequestedBy.Contains(kw, StringComparison.OrdinalIgnoreCase));
 
         var list = q.OrderBy(d => d.Level)
                     .ThenBy(d => d.Name, StringComparer.OrdinalIgnoreCase)
@@ -857,10 +913,23 @@ public sealed class MainForm : Form
             2 => "启动=仅延迟加载",
             _ => "启动=全部",
         });
+        parts.Add(_cboLevel.SelectedIndex switch
+        {
+            1 => "层级=直接依赖",
+            2 => "层级=间接依赖",
+            _ => "层级=全部",
+        });
         if (_chkMismatch.Checked) parts.Add("仅架构不匹配");
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0) parts.Add($"关键词\"{kw}\"");
         return string.Join(", ", parts);
+    }
+
+    /// <summary>导出选项 (排除系统 / 最小集 / 排除架构不匹配) 变化时刷新导出预估, 不影响表格。</summary>
+    private void OnExportOptionChanged(object? sender, EventArgs e)
+    {
+        if (_results.Count == 0 || IsDisposed) return;
+        UpdateStatusBar(ApplyFilter().ToList());
     }
 
     private void OnResetFilter(object? sender, EventArgs e)
@@ -868,6 +937,7 @@ public sealed class MainForm : Form
         _cboStatus.SelectedIndex = 0;
         _cboType.SelectedIndex = 0;
         _cboStartup.SelectedIndex = 0;
+        _cboLevel.SelectedIndex = 0;
         _chkMismatch.Checked = false;
         _txtSearch.Text = "";
         SetStatus("筛选已重置。", MutedColor);
