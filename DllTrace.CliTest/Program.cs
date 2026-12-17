@@ -42,7 +42,7 @@ var ignored = args.Length > 4
     ? args[4].Split(',', StringSplitOptions.RemoveEmptyEntries).Select(SystemInfo.NormalizeName).ToHashSet()
     : null;
 if (ignored != null) Console.WriteLine($"模拟忽略列表: {string.Join(", ", ignored)}");
-var (records, fatal, complete) = DllExporter.Export(dlls, exportDir, exclude, null, null, default, minimal, ignored);
+var (records, fatal, complete) = DllExporter.Export(dlls, exportDir, exclude, null, null, default, minimal, false, ignored);
 if (fatal != null) { Console.WriteLine("导出致命错误: " + fatal); return 1; }
 foreach (var r in records)
     Console.WriteLine($"  [{CopyOutcomeText.Of(r.Outcome)}] {r.Dll.Name}  {r.Detail}");
@@ -157,16 +157,26 @@ internal static class SelfTest
         {
             new() { Name = "mfc140u.dll", FullPath = mfcPath, Found = true, IsSystem = false, RequiredAtStartup = false },
             new() { Name = "kernel32.dll", FullPath = mfcPath, Found = true, IsSystem = true, RequiredAtStartup = true },
+            new() { Name = "badarch.dll", FullPath = mfcPath, Found = true, IsSystem = false, RequiredAtStartup = true, ArchMismatch = true },
         };
         string outDir = Path.Combine(miniRoot, "out");
         var (miniRecords, miniFatal, miniComplete) = DllExporter.Export(
-            exportInput, outDir, excludeSystem: false, minimalStartupOnly: true);
+            exportInput, outDir, excludeSystem: false, minimalStartupOnly: true, skipArchMismatch: true);
         Check(miniFatal == null, "最小集导出: 无致命错误");
         Check(miniRecords.First(r => r.Dll.Name == "mfc140u.dll").Outcome is CopyOutcome.Success or CopyOutcome.Overwritten,
             "最小集导出: 延迟加载的非系统 DLL (mfc140u) 也复制");
         Check(miniRecords.First(r => r.Dll.Name == "kernel32.dll").Outcome == CopyOutcome.SkippedMinimal,
             "最小集导出: 系统 DLL 跳过");
-        Check(miniComplete, "最小集导出: 完整性通过");
+        Check(miniRecords.First(r => r.Dll.Name == "badarch.dll").Outcome == CopyOutcome.SkippedArchMismatch,
+            "导出: 架构不匹配 DLL 按选项跳过");
+        Check(miniComplete, "最小集导出: 完整性通过 (架构不匹配项不计入)");
+
+        // 架构不匹配选项关闭时: 照常复制
+        string outDir2 = Path.Combine(miniRoot, "out2");
+        var (rec2, _, _) = DllExporter.Export(
+            exportInput, outDir2, excludeSystem: false, minimalStartupOnly: false, skipArchMismatch: false);
+        Check(rec2.First(r => r.Dll.Name == "badarch.dll").Outcome is CopyOutcome.Success or CopyOutcome.Overwritten,
+            "导出: 未勾选排除时架构不匹配 DLL 照常复制");
         try { Directory.Delete(miniRoot, true); } catch { }
 
         try { Directory.Delete(tmpDir, true); } catch { }

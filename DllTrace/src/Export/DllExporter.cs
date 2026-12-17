@@ -17,6 +17,7 @@ public enum CopyOutcome
     SkippedMinimal,
     SkippedIgnored,
     SkippedConditional,
+    SkippedArchMismatch,
     SourceMissing,
     Failed,
 }
@@ -41,6 +42,7 @@ public static class CopyOutcomeText
         CopyOutcome.SkippedMinimal  => "已跳过 (最小启动集: 延迟加载依赖)",
         CopyOutcome.SkippedIgnored  => "已跳过 (已忽略: 运行时按需加载)",
         CopyOutcome.SkippedConditional => "已跳过 (Windows 按需加载组件, 运行时由系统提供)",
+        CopyOutcome.SkippedArchMismatch => "已跳过 (架构不匹配: 位数与主程序不一致)",
         CopyOutcome.SourceMissing   => "失败 (源文件缺失)",
         CopyOutcome.Failed          => "失败",
         _                           => "未知",
@@ -67,6 +69,7 @@ public static class DllExporter
     /// 其余全部已找到的非系统 DLL (含 VC++/MFC 运行库与延迟加载依赖) 都会复制,
     /// 保证目标机器无需预装任何运行库。
     /// </param>
+    /// <param name="skipArchMismatch">排除架构不匹配的 DLL (位数与主程序不一致, 实际运行时无法加载)。</param>
     /// <param name="ignoredMissing">用户标记为可忽略的缺失 DLL (规范化小写); 它们不再记为复制失败。</param>
     /// <returns>complete = 导出目录是否已包含全部非系统依赖（可直接配合主程序加载）。</returns>
     public static (List<CopyRecord> Records, string? FatalError, bool Complete) Export(
@@ -75,6 +78,7 @@ public static class DllExporter
         IProgress<string>? progress = null,
         CancellationToken ct = default,
         bool minimalStartupOnly = false,
+        bool skipArchMismatch = false,
         IReadOnlyCollection<string>? ignoredMissing = null)
     {
         var records = new List<CopyRecord>();
@@ -196,6 +200,15 @@ public static class DllExporter
                 continue;
             }
 
+            // 架构不匹配: 位数与主程序不一致, 实际加载器根本无法加载, 复制过去没有意义
+            if (skipArchMismatch && dll.ArchMismatch)
+            {
+                rec.Outcome = CopyOutcome.SkippedArchMismatch;
+                rec.Detail = $"按用户设置排除 (位数 {PeParser.ArchToString(dll.Arch)} 与主程序不一致)";
+                records.Add(rec);
+                continue;
+            }
+
             // 最小集模式: 系统组件由目标 Windows 自带, 一律不复制;
             // 非"系统"的 DLL —— 含 VC++/MFC 运行库与延迟加载依赖 —— 全部随导出目录携带,
             // 保证程序在未安装对应运行库的机器上也能直接运行。
@@ -242,11 +255,13 @@ public static class DllExporter
         }
 
         // ---- 完整性校验：非系统依赖是否都已就位于导出目录 ----
-        // 最小集模式下口径一致: 程序运行所需的全部非系统依赖 (含延迟加载) 都必须就位
+        // 最小集模式下口径一致: 程序运行所需的全部非系统依赖 (含延迟加载) 都必须就位;
+        // 架构不匹配项按用户设置排除时不参与校验
         bool complete = true;
         foreach (var dll in list)
         {
-            if (dll.Found && !dll.IsSystem && !dll.IsApiSet)
+            if (dll.Found && !dll.IsSystem && !dll.IsApiSet
+                && !(skipArchMismatch && dll.ArchMismatch))
             {
                 string dest = Path.Combine(targetDir, Path.GetFileName(dll.FullPath));
                 if (!File.Exists(dest)) { complete = false; break; }

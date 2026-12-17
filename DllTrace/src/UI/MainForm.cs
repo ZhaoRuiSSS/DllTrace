@@ -41,6 +41,7 @@ public sealed class MainForm : Form
     private CheckBox _chkExcludeSystem = null!;
     private CheckBox _chkCopyExe = null!;
     private CheckBox _chkMinimal = null!;
+    private CheckBox _chkSkipMismatch = null!;
     private Button _btnManifestOnly = null!;
     private Button _btnExport = null!;
     private Button _btnOpenDir = null!;
@@ -348,6 +349,14 @@ public sealed class MainForm : Form
             Location = new Point(460, 46),
             ForeColor = Color.FromArgb(55, 65, 81),
         };
+        _chkSkipMismatch = new CheckBox
+        {
+            Text = "排除架构不匹配 DLL",
+            Checked = true,
+            AutoSize = true,
+            Location = new Point(815, 46),
+            ForeColor = Color.FromArgb(55, 65, 81),
+        };
 
         _btnExport = new Button
         {
@@ -382,7 +391,7 @@ public sealed class MainForm : Form
 
         exportPanel.Controls.AddRange(new Control[]
         {
-            lblExport, _txtExportDir, btnBrowseDir, _chkExcludeSystem, _chkCopyExe, _chkMinimal,
+            lblExport, _txtExportDir, btnBrowseDir, _chkExcludeSystem, _chkCopyExe, _chkMinimal, _chkSkipMismatch,
             _btnExport, _btnOpenDir, _btnManifestOnly,
         });
 
@@ -1006,6 +1015,7 @@ public sealed class MainForm : Form
         bool excludeSystem = _chkExcludeSystem.Checked;
         bool copyExe = _chkCopyExe.Checked;
         bool minimal = _chkMinimal.Checked;
+        bool skipMismatch = _chkSkipMismatch.Checked;
 
         SetBusy(true, "正在导出...");
         _ctSource = new CancellationTokenSource();
@@ -1021,7 +1031,7 @@ public sealed class MainForm : Form
         try
         {
             var (records, fatal, complete) = await Task.Run(() =>
-                DllExporter.Export(view, dir, excludeSystem, copyExe ? _exePath : null, progress, ct, minimal, _ignoredMissing), ct);
+                DllExporter.Export(view, dir, excludeSystem, copyExe ? _exePath : null, progress, ct, minimal, skipMismatch, _ignoredMissing), ct);
 
             if (fatal != null)
             {
@@ -1035,12 +1045,12 @@ public sealed class MainForm : Form
 
             string manifestPath = Path.Combine(dir, "manifest.txt");
             var (ok, err) = ManifestWriter.Write(manifestPath, _exePath, _exePe!.Arch, view,
-                records, dir, excludeSystem, copyExe, complete, scope, _ignoredMissing, minimal);
+                records, dir, excludeSystem, copyExe, complete, scope, _ignoredMissing, minimal, skipMismatch);
 
             int copied = records.Count(r => r.Outcome is CopyOutcome.Success or CopyOutcome.Overwritten);
             int skipped = records.Count(r => r.Outcome is CopyOutcome.SkippedSystem or CopyOutcome.SkippedApiSet
                                           or CopyOutcome.SkippedSamePath or CopyOutcome.SkippedMinimal
-                                          or CopyOutcome.SkippedIgnored);
+                                          or CopyOutcome.SkippedIgnored or CopyOutcome.SkippedArchMismatch);
             int failed = records.Count(r => r.Outcome is CopyOutcome.Failed or CopyOutcome.SourceMissing);
 
             string integrity = minimal
@@ -1082,7 +1092,7 @@ public sealed class MainForm : Form
                     ? "最小集模式: 系统组件未复制 (目标 Windows 自带), 程序所需的全部非系统依赖 (含 VC++/MFC 运行库与延迟加载依赖) 已就位。\n"
                     : "";
                 MessageBox.Show(this,
-                    $"导出完成!\n导出范围: {scope}\n复制 {copied} 个, 跳过 {skipped} 个 (系统 DLL / API Set / 同目录 / 最小集)\n" +
+                    $"导出完成!\n导出范围: {scope}\n复制 {copied} 个, 跳过 {skipped} 个 (系统 DLL / API Set / 同目录 / 最小集 / 架构不匹配)\n" +
                     minimalNote +
                     $"完整性校验通过: 筛选范围内的非系统依赖已就位, 可直接配合主程序加载。\n清单: {manifestPath}",
                     "导出结果", MessageBoxButtons.OK, MessageBoxIcon.Information);

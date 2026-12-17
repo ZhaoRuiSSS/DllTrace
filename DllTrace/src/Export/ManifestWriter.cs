@@ -37,7 +37,8 @@ public static class ManifestWriter
         bool exportComplete = true,
         string? scopeDescription = null,
         IReadOnlyCollection<string>? ignoredMissing = null,
-        bool minimalMode = false)
+        bool minimalMode = false,
+        bool skipArchMismatch = false)
     {
         try
         {
@@ -162,6 +163,13 @@ public static class ManifestWriter
                         : "  通过: 全部已找到的应用/第三方依赖均已就位。");
                     if (minimalMode)
                         sb.AppendLine("  说明: 最小集模式未复制系统组件, 目标机器需为同代 Windows (系统 DLL 由系统自行加载)。");
+                    if (skipArchMismatch)
+                    {
+                        int skippedMismatch = copyRecords?.Count(r => r.Outcome == CopyOutcome.SkippedArchMismatch)
+                                              ?? dlls.Count(d => d.ArchMismatch);
+                        if (skippedMismatch > 0)
+                            sb.AppendLine($"  说明: 按用户设置排除 {skippedMismatch} 个架构不匹配的 DLL (位数与主程序不一致, 实际运行时无法加载)。");
+                    }
                     if (missing > 0)
                         sb.AppendLine($"  注意: 另有 {missing} 个依赖在分析阶段即缺失 (见上方[缺失依赖]), 目标机器上同样找不到它们。");
                     if (conditional > 0)
@@ -174,7 +182,7 @@ public static class ManifestWriter
                     sb.AppendLine("  未完全通过, 以下已找到的非系统依赖不在导出目录中, 加载主程序时可能失败:");
                     foreach (var d in dlls)
                     {
-                        if (d.Found && !d.IsSystem && !d.IsApiSet)
+                        if (d.Found && !d.IsSystem && !d.IsApiSet && !(skipArchMismatch && d.ArchMismatch))
                         {
                             string dest = Path.Combine(exportDir ?? "", Path.GetFileName(d.FullPath));
                             if (!File.Exists(dest))
