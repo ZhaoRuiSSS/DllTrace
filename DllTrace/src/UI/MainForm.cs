@@ -43,6 +43,7 @@ public sealed class MainForm : Form
     private CheckBox _chkCopyExe = null!;
     private CheckBox _chkMinimal = null!;
     private CheckBox _chkSkipMismatch = null!;
+    private Label _lblExportEstimate = null!;
     private Button _btnManifestOnly = null!;
     private Button _btnExport = null!;
     private Button _btnOpenDir = null!;
@@ -223,8 +224,9 @@ public sealed class MainForm : Form
         };
         _chkMismatch.CheckedChanged += (_, _) => FillGrid();
 
-        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(712, 10), ForeColor = MutedColor };
-        _txtSearch = new TextBox { Width = 138, Location = new Point(756, 7) };
+        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(710, 10), ForeColor = MutedColor };
+        // 标签"关键词:"约 54px 宽, 输入框 x=766 保证不重叠
+        _txtSearch = new TextBox { Width = 128, Location = new Point(766, 7) };
         _txtSearch.TextChanged += (_, _) => FillGrid();
 
         _btnResetFilter = new Button
@@ -314,7 +316,7 @@ public sealed class MainForm : Form
         _grid.ContextMenuStrip = ctx;
 
         // ---- 导出面板 ----
-        var exportPanel = new Panel { Dock = DockStyle.Bottom, Height = 78, BackColor = Color.White };
+        var exportPanel = new Panel { Dock = DockStyle.Bottom, Height = 100, BackColor = Color.White };
         exportPanel.Paint += (s, e) =>
             e.Graphics.DrawLine(new Pen(Color.FromArgb(229, 231, 235)), 0, 0, exportPanel.Width, 0);
 
@@ -369,6 +371,15 @@ public sealed class MainForm : Form
             ForeColor = Color.FromArgb(55, 65, 81),
         };
         _chkSkipMismatch.CheckedChanged += OnExportOptionChanged;
+        _lblExportEstimate = new Label
+        {
+            Text = "",
+            AutoSize = true,
+            Location = new Point(466, 74),
+            Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+            ForeColor = AccentColor,
+            Visible = false,
+        };
 
         _btnExport = new Button
         {
@@ -404,7 +415,7 @@ public sealed class MainForm : Form
         exportPanel.Controls.AddRange(new Control[]
         {
             lblExport, _txtExportDir, btnBrowseDir, _chkExcludeSystem, _chkCopyExe, _chkMinimal, _chkSkipMismatch,
-            _btnExport, _btnOpenDir, _btnManifestOnly,
+            _lblExportEstimate, _btnExport, _btnOpenDir, _btnManifestOnly,
         });
 
         // ---- 状态栏 ----
@@ -697,18 +708,23 @@ public sealed class MainForm : Form
                     AutoSize = true,
                     Location = new Point(10, 1),
                 };
-                chip.Controls.Add(num);
-                chip.Controls.Add(new Label
+                var caption = new Label
                 {
                     Font = new Font("Microsoft YaHei UI", 7.8F),
                     AutoSize = true,
                     Location = new Point(10, 21),
                     ForeColor = MutedColor,
                     Text = def.Caption,
-                });
+                };
+                chip.Controls.Add(num);
+                chip.Controls.Add(caption);
                 _summaryPanel.Controls.Add(chip);
                 _chips.Add((num, def.Value, def.Hot));
+                // 注意: ToolTip 设在父 Panel 上不会覆盖子 Label —— 必须逐个设置,
+                // 否则鼠标悬停在数字/文字上时提示不弹出
                 _chipTooltip.SetToolTip(chip, def.Hint);
+                _chipTooltip.SetToolTip(num, def.Hint);
+                _chipTooltip.SetToolTip(caption, def.Hint);
             }
         }
 
@@ -793,6 +809,21 @@ public sealed class MainForm : Form
             }
             totalBytes += len;
         }
+        // 勾选"同时复制主程序"时把主程序体积计入预估
+        if (_chkCopyExe.Checked && !string.IsNullOrEmpty(_exePath))
+        {
+            willCopy++;
+            if (!_fileSizeCache.TryGetValue(_exePath, out long exeLen))
+            {
+                try { exeLen = new FileInfo(_exePath).Length; } catch { exeLen = 0; }
+                _fileSizeCache[_exePath] = exeLen;
+            }
+            totalBytes += exeLen;
+        }
+
+        // 显眼位置: 导出面板右上角, 蓝色加粗, 随筛选与导出选项实时刷新
+        _lblExportEstimate.Visible = true;
+        _lblExportEstimate.Text = $"导出预估: 复制 {willCopy} 个 ({FormatSize(totalBytes)}), 跳过 {willSkip} 个";
 
         SetStatus($"显示 {view.Count} / 共 {_results.Count} 条 | 有效缺失 {missing}" +
                   (extra.Count > 0 ? $" ({string.Join(", ", extra)})" : "") +
