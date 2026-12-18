@@ -39,6 +39,8 @@ public sealed class DllInfo
     public string Status { get; set; } = "";
     /// <summary>解析或解析 PE 时的附加错误信息。</summary>
     public string? Error { get; set; }
+    /// <summary>文件版本资源（如 "10.0.19041.1"）；无版本信息或未找到时为 null。用于版本冲突提示。</summary>
+    public string? FileVersion { get; set; }
 }
 
 /// <summary>
@@ -205,6 +207,7 @@ public sealed class DependencyResolver
             info.FullPath = candidate;
             info.IsSystem = SystemInfo.IsSystemComponent(name, candidate);
             info.Status = info.IsSystem ? "系统组件" : "应用/第三方";
+            info.FileVersion = ReadFileVersion(candidate);
 
             var pe = PeParser.Parse(candidate);
             if (pe.Error == null)
@@ -231,6 +234,7 @@ public sealed class DependencyResolver
                 info.Status = info.IsSystem
                     ? "系统组件仓库 (WinSxS, 运行时按需投影)"
                     : "可再分发包运行库 (WinSxS 仓库)";
+                info.FileVersion = ReadFileVersion(sxs);
                 var pe = PeParser.Parse(sxs);
                 if (pe.Error == null)
                 {
@@ -256,6 +260,17 @@ public sealed class DependencyResolver
         }
 
         return info;
+    }
+
+    /// <summary>读取文件版本资源；失败或无版本信息返回 null。</summary>
+    private static string? ReadFileVersion(string path)
+    {
+        try
+        {
+            string v = System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? "";
+            return v.Length > 0 ? v : null;
+        }
+        catch { return null; }
     }
 
     /// <summary>

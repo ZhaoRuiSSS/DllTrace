@@ -32,6 +32,13 @@ int CountTreeNodes(DependencyTreeBuilder.TreeNodeData n)
 }
 Console.WriteLine($"依赖树投影: {CountTreeNodes(treeSmoke)} 个树节点 (依赖 {dlls.Count} 个, 含引用/循环占位)");
 
+// 版本冲突扫描冒烟 (真实数据)
+var conflicts = VersionConflictScanner.Scan(dlls);
+Console.WriteLine($"版本冲突扫描: {conflicts.Count} 个同名多副本名称" +
+                  (conflicts.Count > 0 ? $" ({string.Join(", ", conflicts.Keys.Take(5))}{(conflicts.Count > 5 ? " ..." : "")})" : ""));
+int withVersionDivergence = conflicts.Values.Count(VersionConflictScanner.HasVersionDivergence);
+Console.WriteLine($"版本冲突 (同名不同版): {withVersionDivergence} 个");
+
 Console.WriteLine($"\n依赖总数: {dlls.Count}");
 Console.WriteLine($"已找到: {dlls.Count(d => d.Found)}  缺失: {dlls.Count(d => !d.Found)}  系统组件: {dlls.Count(d => d.Found && d.IsSystem)}  架构不匹配: {dlls.Count(d => d.ArchMismatch)}");
 
@@ -234,6 +241,71 @@ internal static class SelfTest
             "树投影: 延迟边标志传递到节点且无子树");
         Check(nodeB.Children[0].Name == D && nodeB.Children[0].Delayed == false,
             "树投影: 静态边默认在前");
+
+        // 8. 视图过滤投影: 仅保留命中节点及其祖先链
+        var filteredRoot = DependencyTreeBuilder.Build("root", "app.exe", treeEdges, treeByKey,
+            DependencyTreeBuilder.DefaultMaxNodes,
+            keepPredicate: info => !info.Found);   // 只有"缺失"节点才保留
+        Check(filteredRoot.Children.Count >= 0, "过滤投影: 空谓词结果可构建");
+        // 标记 y 为缺失, 验证 x→y 路径保留而 b/c 子树剔除
+        treeByKey[Y].Found = false;
+        var missingRoot = DependencyTreeBuilder.Build("root", "app.exe", treeEdges, treeByKey,
+            DependencyTreeBuilder.DefaultMaxNodes,
+            keepPredicate: info => !info.Found);
+        Check(missingRoot.Children.Count == 1 && missingRoot.Children[0].Name == X,
+            "过滤投影: 仅缺失视图只保留通往 y 的路径 (b/c 子树剔除)");
+        var nodeX2 = missingRoot.Children[0];
+        // x 自环边两端都在保留集内, 因此过滤视图中 x 仍有 2 个子节点: 循环引用占位 + y
+        Check(nodeX2.Children.Count == 2 && nodeX2.Children[0].IsReference &&
+              nodeX2.Children[0].Name == X &&
+              nodeX2.Children[1].Name == Y && !nodeX2.Children[1].IsReference,
+            "过滤投影: 缺失节点 y 完整展开, 自环边保留为循环引用占位");
+        treeByKey[Y].Found = true;
+
+        // 9. 节点上限: 超限后出现上限占位节点且不再爆炸
+        int CountNodesLocal(DependencyTreeBuilder.TreeNodeData n)
+        {
+            int c = 1;
+            foreach (var ch in n.Children) c += CountNodesLocal(ch);
+            return c;
+        }
+        var capEdges = new List<(string Parent, string Child, bool Delayed)>();
+        for (int i = 0; i < 20; i++)
+            capEdges.Add(("root", $"m{i}.dll", false));
+        var capRoot = DependencyTreeBuilder.Build("root", "app.exe", capEdges,
+            capEdges.Select(e => e.Child).Distinct().ToDictionary(
+                k => k, k => new DllInfo { Name = k, Found = true }, StringComparer.Ordinal),
+            maxTotalNodes: 5);
+        int capTotal = CountNodesLocal(capRoot);
+        // 上限语义: 1 根 + 4 真实节点 + 1 上限占位 = 6 (计数含占位)
+        Check(capRoot.Children.Count(n => !n.IsReference) == 4 &&
+              capRoot.Children.Any(n => n.IsReference && n.Note == "上限") &&
+              capTotal == 6,
+            "节点上限: 达到 maxTotalNodes 后输出上限占位且不再爆炸");
+
+        // 10. 版本冲突扫描: 同名多副本检出 (临时目录 + 假 DLL 文件)
+        string scanRoot = Path.Combine(Path.GetTempPath(), $"dlltrace-scan-{Guid.NewGuid():N}");
+        string dirA = Path.Combine(scanRoot, "a"), dirB = Path.Combine(scanRoot, "b");
+        Directory.CreateDirectory(dirA);
+        Directory.CreateDirectory(dirB);
+        File.WriteAllText(Path.Combine(dirA, "a.dll"), "fake");
+        File.WriteAllText(Path.Combine(dirB, "a.dll"), "fake");
+        File.WriteAllText(Path.Combine(dirB, "b.dll"), "fake");
+        var scanDlls = new List<DllInfo>
+        {
+            new() { Name = "a.dll", Found = true, FullPath = Path.Combine(dirA, "a.dll") },
+            new() { Name = "b.dll", Found = true, FullPath = Path.Combine(dirB, "b.dll") },
+        };
+        var conflicts = VersionConflictScanner.Scan(scanDlls);
+        Check(conflicts.ContainsKey(SystemInfo.NormalizeName("a.dll")),
+            "冲突扫描: a.dll 在两个目录均有副本 -> 检出");
+        Check(conflicts[SystemInfo.NormalizeName("a.dll")].Count == 2,
+            "冲突扫描: a.dll 副本数为 2");
+        Check(!conflicts.ContainsKey(SystemInfo.NormalizeName("b.dll")),
+            "冲突扫描: b.dll 单副本不误报");
+        Check(VersionConflictScanner.Scan(Array.Empty<DllInfo>()).Count == 0,
+            "冲突扫描: 空输入返回空结果");
+        try { Directory.Delete(scanRoot, true); } catch { }
 
         try { Directory.Delete(tmpDir, true); } catch { }
         Console.WriteLine($"\n结果: {_fail} 项失败");

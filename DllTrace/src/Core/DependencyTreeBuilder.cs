@@ -36,11 +36,13 @@ public static class DependencyTreeBuilder
     /// <param name="edges">完整依赖边列表（键为规范化名称）。</param>
     /// <param name="dllsByKey">规范化名称 → DllInfo 映射。</param>
     /// <param name="maxTotalNodes">渲染节点总数上限。</param>
+    /// <param name="keepPredicate">可选视图过滤：仅保留命中节点及其全部祖先链（如"仅缺失"视图）。</param>
     public static TreeNodeData Build(
         string rootKey, string rootDisplay,
         IEnumerable<(string Parent, string Child, bool Delayed)> edges,
         IReadOnlyDictionary<string, DllInfo> dllsByKey,
-        int maxTotalNodes = DefaultMaxNodes)
+        int maxTotalNodes = DefaultMaxNodes,
+        Func<DllInfo, bool>? keepPredicate = null)
     {
         // 邻接表: 父 -> [(子, 延迟)]，完全相同的边去重
         var adjacency = new Dictionary<string, List<(string Child, bool Delayed)>>(StringComparer.Ordinal);
@@ -52,6 +54,39 @@ public static class DependencyTreeBuilder
                 adjacency[p] = list = new List<(string Child, bool)>();
             list.Add((c, d));
         }
+
+        // 视图过滤: 保留命中节点 + 全部祖先链, 丢弃其余边 (如"仅缺失"视图)
+        if (keepPredicate != null)
+        {
+            var parentsOf = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var kvp in adjacency)
+                foreach (var (child, _) in kvp.Value)
+                {
+                    if (!parentsOf.TryGetValue(child, out var plist))
+                        parentsOf[child] = plist = new List<string>();
+                    plist.Add(kvp.Key);
+                }
+
+            var kept = new HashSet<string>(StringComparer.Ordinal) { rootKey };
+            var stack = new Stack<string>();
+            foreach (var (key, info) in dllsByKey)
+                if (keepPredicate(info))
+                    stack.Push(key);
+            while (stack.Count > 0)
+            {
+                string k = stack.Pop();
+                if (!kept.Add(k)) continue;
+                if (parentsOf.TryGetValue(k, out var plist))
+                    foreach (var p in plist) stack.Push(p);
+            }
+            adjacency = adjacency
+                .Where(kvp => kept.Contains(kvp.Key))
+                .ToDictionary(
+                    kvp => kvp.Key,
+                    kvp => kvp.Value.Where(pair => kept.Contains(pair.Child)).ToList(),
+                    StringComparer.Ordinal);
+        }
+
         // 同父的子节点排序: 静态导入在前、延迟在后，组内按名称
         foreach (var list in adjacency.Values)
             list.Sort((a, b) =>

@@ -90,6 +90,7 @@ public sealed class MainForm : Form
     private IReadOnlyList<(string Parent, string Child, bool Delayed)>? _treeEdges;
     private string _treeRootKey = "";
     private string _treeRootName = "";
+    private IReadOnlyDictionary<string, IReadOnlyList<VersionCopy>>? _conflicts;
 
     public MainForm()
     {
@@ -724,6 +725,7 @@ public sealed class MainForm : Form
             _treeEdges = resolver.Edges;
             _treeRootKey = resolver.RootKey;
             _treeRootName = Path.GetFileName(full);
+            _conflicts = null;   // 新分析, 版本冲突扫描缓存作废
             _summaryPanel.Visible = true;
             _filterPanel.Visible = true;
             FillSummary();
@@ -1365,12 +1367,39 @@ public sealed class MainForm : Form
     private void OnShowTree(object? sender, EventArgs e)
     {
         if (_busy || _results.Count == 0 || _treeEdges == null) return;
-        var form = new DependencyTreeForm(
-            _treeRootName, _treeRootKey, _treeEdges, _results,
-            FilteredView,
-            LocateInGrid,
-            d => IsIgnoredMissing(d) || IsAutoConditional(d));
-        form.Show(this);
+
+        // 版本冲突扫描 (首次打开时执行一次, 之后复用缓存)
+        if (_conflicts == null)
+        {
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                _conflicts = VersionConflictScanner.Scan(_results);
+            }
+            catch
+            {
+                _conflicts = new Dictionary<string, IReadOnlyList<VersionCopy>>();
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+        }
+
+        try
+        {
+            var form = new DependencyTreeForm(
+                _treeRootName, _treeRootKey, _treeEdges, _results,
+                FilteredView,
+                LocateInGrid,
+                d => IsIgnoredMissing(d) || IsAutoConditional(d),
+                _conflicts);
+            form.Show(this);
+        }
+        catch (Exception ex)
+        {
+            ShowError($"打开依赖树失败:\n{ex.Message}", "错误");
+        }
     }
 
     /// <summary>在主列表中定位指定 DLL (清空选择 → 选中 → 滚动到可见)。</summary>

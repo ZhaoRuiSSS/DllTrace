@@ -4,15 +4,17 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using DllTrace.Core;
 
 namespace DllTrace.UI;
 
 /// <summary>
-/// 依赖树视图窗口：树形展示 exe → DLL 的完整依赖链。
-/// 节点着色与主列表一致（缺失红 / 不匹配橙 / 系统灰 / 延迟加载蓝灰 / 引用斜体灰）；
-/// 惰性展开（点击才构建子层）；双击或"在列表中定位"跳回主列表对应行。
+/// 依赖树视图窗口：树形展示 exe → DLL 的完整依赖链（方向自上而下：父模块 → 依赖）。
+/// 功能：搜索定位（高亮 + 循环跳转）、视图过滤（全部/仅缺失/仅非系统/仅启动必需）、
+/// 展开全部/折叠、节点详情面板、版本冲突/多副本提示、缺失与循环引用标识、Mermaid 导出。
+/// 性能：数据模型一次性投影（含节点上限），UI 惰性展开（展开多少构建多少），搜索带防抖。
 /// </summary>
 public sealed class DependencyTreeForm : Form
 {
@@ -23,6 +25,40 @@ public sealed class DependencyTreeForm : Form
     private readonly string _rootKey;
     private readonly string _rootDisplay;
     private readonly IReadOnlyList<(string Parent, string Child, bool Delayed)> _edges;
+    private readonly Dictionary<string, DllInfo> _byKey;
+    private readonly IReadOnlyDictionary<string, IReadOnlyList<VersionCopy>> _conflicts;
+
+    private DependencyTreeBuilder.TreeNodeData _rootData = null!;
+
+    // 视图过滤
+    private readonly ComboBox _cboView = null!;
+    private static readonly (string Label, Func<DllInfo, bool>? Predicate)[] Views =
+    {
+        ("全部依赖", null),
+        ("仅缺失", d => !d.Found),
+        ("仅非系统", d => !d.IsSystem),
+        ("仅启动必需", d => d.RequiredAtStartup),
+    };
+
+    // 搜索
+    private readonly TextBox _txtSearch = null!;
+    private readonly Label _lblSearchInfo = null!;
+    private readonly Label _lblStats = null!;
+    private readonly System.Windows.Forms.Timer _searchTimer = new() { Interval = 350 };
+    private readonly HashSet<DependencyTreeBuilder.TreeNodeData> _matchData = new();
+    private readonly HashSet<DependencyTreeBuilder.TreeNodeData> _matchPaths = new();
+    private readonly List<TreeNode> _matchUi = new();
+    private int _matchIndex = -1;
+
+    // 详情面板
+    private readonly Label _lblDetName = null!;
+    private readonly Label _lblDetStatus = null!;
+    private readonly Label _lblDetVersion = null!;
+    private readonly Label _lblDetArch = null!;
+    private readonly Label _lblDetLevel = null!;
+    private readonly Label _lblDetBy = null!;
+    private readonly Label _lblDetPath = null!;
+    private readonly Label _lblDetConflict = null!;
 
     private static readonly Font BoldFont = new("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
     private static readonly Font ItalicFont = new("Microsoft YaHei UI", 9.5F, FontStyle.Italic);
@@ -42,7 +78,10 @@ public sealed class DependencyTreeForm : Form
     private static readonly Color WarnColor = Color.FromArgb(217, 119, 6);
     private static readonly Color MutedColor = Color.FromArgb(107, 114, 128);
     private static readonly Color DelayBlue = Color.FromArgb(59, 92, 138);
+    private static readonly Color PathGray = Color.FromArgb(89, 98, 117);
+    private static readonly Color ConflictPurple = Color.FromArgb(126, 58, 178);  // 版本冲突/多副本
     private static readonly Color SelectionBg = Color.FromArgb(219, 234, 254);
+    private static readonly Color MatchBg = Color.FromArgb(255, 244, 199);        // 搜索命中淡黄
 
     public DependencyTreeForm(
         string rootDisplay, string rootKey,
@@ -50,7 +89,8 @@ public sealed class DependencyTreeForm : Form
         IEnumerable<DllInfo> allDlls,
         Func<IEnumerable<DllInfo>> filteredProvider,
         Action<string> locateInGrid,
-        Func<DllInfo, bool> isIgnored)
+        Func<DllInfo, bool> isIgnored,
+        IReadOnlyDictionary<string, IReadOnlyList<VersionCopy>> conflicts)
     {
         _rootDisplay = rootDisplay;
         _rootKey = rootKey;
@@ -58,19 +98,104 @@ public sealed class DependencyTreeForm : Form
         _filteredProvider = filteredProvider;
         _locateInGrid = locateInGrid;
         _isIgnored = isIgnored;
+        _conflicts = conflicts;
+        _byKey = allDlls.ToDictionary(d => SystemInfo.NormalizeName(d.Name), StringComparer.Ordinal);
 
         Text = $"依赖树 - {rootDisplay}";
         StartPosition = FormStartPosition.CenterParent;
-        Size = new Size(920, 660);
-        MinimumSize = new Size(620, 420);
+        Size = new Size(1180, 720);
+        MinimumSize = new Size(760, 480);
         BackColor = Color.White;
         Font = new Font("Microsoft YaHei UI", 9.5F);
         ShowInTaskbar = false;
         try { Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
-        var byKey = allDlls.ToDictionary(d => SystemInfo.NormalizeName(d.Name), StringComparer.Ordinal);
-        var rootData = DependencyTreeBuilder.Build(rootKey, rootDisplay, edges, byKey);
+        // ---- 顶部工具条: 统计 + 搜索 + 视图 + 展开折叠 ----
+        var top = new Panel { Dock = DockStyle.Top, Height = 40, BackColor = Color.FromArgb(249, 250, 251), Padding = new Padding(10, 8, 10, 0) };
 
+        _lblStats = new Label { Text = "", AutoSize = true, Location = new Point(12, 11), ForeColor = MutedColor };
+
+        _txtSearch = new TextBox
+        {
+            Location = new Point(200, 8),
+            Size = new Size(220, 25),
+            Anchor = AnchorStyles.Top | AnchorStyles.Left,
+        };
+        _txtSearch.TextChanged += (_, _) => { _searchTimer.Stop(); _searchTimer.Start(); };
+        _txtSearch.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                JumpToMatch();
+            }
+            if (e.KeyCode == Keys.Escape)
+            {
+                _txtSearch.Text = "";
+            }
+        };
+        _searchTimer.Tick += (_, _) => { _searchTimer.Stop(); ApplySearch(); };
+
+        _lblSearchInfo = new Label { Text = "", AutoSize = true, Location = new Point(428, 12), ForeColor = MutedColor };
+
+        _cboView = new ComboBox
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList,
+            Location = new Point(540, 8),
+            Size = new Size(120, 25),
+        };
+        foreach (var (label, _) in Views) _cboView.Items.Add(label);
+        _cboView.SelectedIndex = 0;
+        _cboView.SelectedIndexChanged += (_, _) => { RebuildTree(); ApplySearch(); };
+
+        var btnExpandAll = new Button { Text = "展开全部", Size = new Size(84, 26), FlatStyle = FlatStyle.Flat, Location = new Point(672, 8) };
+        btnExpandAll.FlatAppearance.BorderColor = Color.FromArgb(209, 213, 219);
+        btnExpandAll.Click += OnExpandAll;
+        var btnCollapse = new Button { Text = "折叠到根", Size = new Size(84, 26), FlatStyle = FlatStyle.Flat, Location = new Point(760, 8) };
+        btnCollapse.FlatAppearance.BorderColor = Color.FromArgb(209, 213, 219);
+        btnCollapse.Click += (_, _) => CollapseToRoot();
+
+        top.Controls.AddRange(new Control[] { _lblStats, _txtSearch, _lblSearchInfo, _cboView, btnExpandAll, btnCollapse });
+
+        // ---- 右侧详情面板 ----
+        var detail = new Panel { Dock = DockStyle.Right, Width = 300, BackColor = Color.FromArgb(249, 250, 251), Padding = new Padding(12, 10, 12, 10) };
+        var detTitle = new Label
+        {
+            Text = "节点详情",
+            Font = new Font("Microsoft YaHei UI", 10.5F, FontStyle.Bold),
+            ForeColor = InkDark,
+            AutoSize = true,
+            Location = new Point(12, 10),
+        };
+        _lblDetName = MakeDetailLabel(bold: true, top: 40);
+        _lblDetStatus = MakeDetailLabel(top: 72);
+        _lblDetVersion = MakeDetailLabel(top: 102);
+        _lblDetArch = MakeDetailLabel(top: 132);
+        _lblDetLevel = MakeDetailLabel(top: 162);
+        _lblDetBy = MakeDetailLabel(top: 192);
+        _lblDetPath = new Label
+        {
+            Font = Font,
+            ForeColor = PathGray,
+            Location = new Point(12, 222),
+            Size = new Size(detail.Width - 24, 110),
+            BorderStyle = BorderStyle.None,
+            BackColor = Color.Transparent,
+        };
+        _lblDetPath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _lblDetConflict = new Label
+        {
+            Font = Font,
+            ForeColor = ConflictPurple,
+            Location = new Point(12, 336),
+            Size = new Size(detail.Width - 24, 150),
+            BackColor = Color.Transparent,
+        };
+        _lblDetConflict.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        detail.Controls.AddRange(new Control[] { detTitle, _lblDetName, _lblDetStatus, _lblDetVersion, _lblDetArch, _lblDetLevel, _lblDetBy, _lblDetPath, _lblDetConflict });
+
+        // ---- 树 ----
         _tree = new TreeView
         {
             Dock = DockStyle.Fill,
@@ -88,11 +213,7 @@ public sealed class DependencyTreeForm : Form
         _tree.NodeMouseDoubleClick += OnNodeDoubleClick;
         _tree.NodeMouseHover += OnNodeHover;
         _tree.MouseLeave += (_, _) => _toolTip.RemoveAll();
-
-        var rootUi = CreateUiNode(rootData, bold: true);
-        _tree.Nodes.Add(rootUi);
-        FillChildren(rootUi, rootData);
-        rootUi.Expand();
+        _tree.AfterSelect += (_, _) => UpdateDetailPanel();
 
         // ---- 底部: 图例 + 操作按钮 ----
         var bottom = new Panel { Dock = DockStyle.Bottom, Height = 46, BackColor = Color.FromArgb(249, 250, 251) };
@@ -100,15 +221,17 @@ public sealed class DependencyTreeForm : Form
         var legend = new FlowLayoutPanel
         {
             Location = new Point(12, 12),
-            Size = new Size(560, 26),
+            Size = new Size(700, 26),
             BackColor = Color.Transparent,
         };
         AddLegend(legend, "缺失", DangerColor);
         AddLegend(legend, "架构不匹配", WarnColor);
+        AddLegend(legend, "版本冲突/多副本", ConflictPurple);
         AddLegend(legend, "系统组件", Color.FromArgb(96, 96, 96));
         AddLegend(legend, "（延迟加载）", DelayBlue);
         AddLegend(legend, "↗ 引用（灰）", MutedColor);
         AddLegend(legend, "↻ 循环引用", DangerColor);
+        AddLegend(legend, "方向: 父模块 ↓ 依赖", MutedColor);
 
         var btnLocate = new Button
         {
@@ -137,7 +260,23 @@ public sealed class DependencyTreeForm : Form
             btnLocate.Enabled = _tree.SelectedNode?.Tag is DependencyTreeBuilder.TreeNodeData { IsReference: false };
 
         Controls.Add(_tree);
+        Controls.Add(detail);
+        Controls.Add(top);
         Controls.Add(bottom);
+
+        RebuildTree();
+    }
+
+    private Label MakeDetailLabel(bool bold = false, int top = 0)
+    {
+        return new Label
+        {
+            Font = bold ? new Font("Microsoft YaHei UI", 10F, FontStyle.Bold) : Font,
+            ForeColor = InkDark,
+            Location = new Point(12, top),
+            AutoSize = false,
+            Size = new Size(276, 26),
+        };
     }
 
     private static void AddLegend(FlowLayoutPanel panel, string text, Color color)
@@ -149,6 +288,54 @@ public sealed class DependencyTreeForm : Form
             AutoSize = true,
             Margin = new Padding(0, 6, 14, 0),
         });
+    }
+
+    // ================= 数据构建与视图切换 =================
+
+    /// <summary>按当前视图过滤重建数据模型与 UI 树。</summary>
+    private void RebuildTree()
+    {
+        var predicate = Views[Math.Max(_cboView.SelectedIndex, 0)].Predicate;
+        try
+        {
+            _rootData = DependencyTreeBuilder.Build(_rootKey, _rootDisplay, _edges, _byKey,
+                DependencyTreeBuilder.DefaultMaxNodes, predicate);
+        }
+        catch (Exception ex)
+        {
+            _rootData = new DependencyTreeBuilder.TreeNodeData { Name = _rootDisplay };
+            MessageBox.Show(this, $"构建依赖树失败:\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+
+        int dataCount = CountDataNodes(_rootData);
+        _lblStats.Text = $"依赖 {_byKey.Count} 个 · 树节点 {dataCount} 个";
+
+        _tree.BeginUpdate();
+        _tree.Nodes.Clear();
+        var rootUi = CreateUiNode(_rootData, bold: true);
+        _tree.Nodes.Add(rootUi);
+        FillChildren(rootUi, _rootData);
+        _tree.EndUpdate();
+        rootUi.Expand();
+
+        if (_rootData.Children.Count == 0)
+            _lblSearchInfo.Text = "当前视图下没有依赖节点";
+        else
+            _lblSearchInfo.Text = "";
+
+        // 数据变了, 搜索状态作废
+        _matchData.Clear();
+        _matchPaths.Clear();
+        _matchUi.Clear();
+        _matchIndex = -1;
+        if (_txtSearch.Text.Length > 0) ApplySearch();
+    }
+
+    private static int CountDataNodes(DependencyTreeBuilder.TreeNodeData n)
+    {
+        int c = 1;
+        foreach (var ch in n.Children) c += CountDataNodes(ch);
+        return c;
     }
 
     // ================= 节点构建（惰性） =================
@@ -177,19 +364,160 @@ public sealed class DependencyTreeForm : Form
             ui.Nodes.Add(CreateUiNode(child));
     }
 
-    // ================= 事件处理 =================
+    /// <summary>确保 UI 节点的子节点已构建（替换占位节点）。</summary>
+    private static void EnsureChildrenBuilt(TreeNode ui, DependencyTreeBuilder.TreeNodeData data)
+    {
+        if (data.HasChildren && ui.Nodes.Count == 1 && ui.Nodes[0].Tag as string == DummyMarker)
+        {
+            ui.Nodes.Clear();
+            FillChildren(ui, data);
+        }
+    }
+
+    // ================= 展开 / 折叠 =================
 
     private void OnBeforeExpand(object? sender, TreeViewCancelEventArgs e)
     {
         if (e.Node is null) return;
         // 占位节点 → 替换为真实子节点
-        if (e.Node.Nodes.Count == 1 && e.Node.Nodes[0].Tag as string == DummyMarker)
+        if (e.Node.Tag is DependencyTreeBuilder.TreeNodeData data)
+            EnsureChildrenBuilt(e.Node, data);
+    }
+
+    private void OnExpandAll(object? sender, EventArgs e)
+    {
+        int total = CountDataNodes(_rootData);
+        if (total > 3000 &&
+            MessageBox.Show(this, $"当前视图共 {total} 个节点，展开全部可能需要数秒。继续？",
+                "确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+
+        Cursor = Cursors.WaitCursor;
+        _tree.BeginUpdate();
+        try
         {
-            e.Node.Nodes.Clear();
-            if (e.Node.Tag is DependencyTreeBuilder.TreeNodeData data)
-                FillChildren(e.Node, data);
+            BuildAllChildren(_tree.Nodes[0], _rootData);
+            _tree.ExpandAll();
+            _tree.Nodes[0].EnsureVisible();
+        }
+        finally
+        {
+            _tree.EndUpdate();
+            Cursor = Cursors.Default;
         }
     }
+
+    /// <summary>递归把整棵数据树全部物化为 UI 节点（ExpandAll 前必须做完）。</summary>
+    private static void BuildAllChildren(TreeNode ui, DependencyTreeBuilder.TreeNodeData data)
+    {
+        EnsureChildrenBuilt(ui, data);
+        for (int i = 0; i < ui.Nodes.Count && i < data.Children.Count; i++)
+            BuildAllChildren(ui.Nodes[i], data.Children[i]);
+    }
+
+    private void CollapseToRoot()
+    {
+        _tree.CollapseAll();
+        _tree.Nodes[0].Expand();
+    }
+
+    // ================= 搜索 =================
+
+    /// <summary>执行搜索: 数据层找全部匹配 + 祖先路径, UI 层展开路径、高亮、可循环跳转。</summary>
+    private void ApplySearch()
+    {
+        string kw = _txtSearch.Text.Trim();
+        _matchData.Clear();
+        _matchPaths.Clear();
+        _matchUi.Clear();
+        _matchIndex = -1;
+        if (kw.Length == 0)
+        {
+            _lblSearchInfo.Text = "";
+            _tree.Invalidate();
+            return;
+        }
+
+        // 数据层 DFS: 匹配节点及其祖先链 (引用占位节点同样参与匹配)
+        var path = new Stack<DependencyTreeBuilder.TreeNodeData>();
+        void Visit(DependencyTreeBuilder.TreeNodeData n)
+        {
+            path.Push(n);
+            if (n.Name.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            {
+                _matchData.Add(n);
+                foreach (var p in path) _matchPaths.Add(p);
+            }
+            foreach (var c in n.Children) Visit(c);
+            path.Pop();
+        }
+        Visit(_rootData);
+
+        if (_matchData.Count == 0)
+        {
+            _lblSearchInfo.Text = "无匹配";
+            _tree.Invalidate();
+            return;
+        }
+        _lblSearchInfo.Text = $"匹配 {_matchData.Count} 个 (Enter 跳转)";
+
+        // UI 层: 展开通往匹配节点的路径, 收集可跳转的 UI 节点
+        _tree.BeginUpdate();
+        try
+        {
+            ExpandMatchPaths(_tree.Nodes[0], _rootData);
+        }
+        finally
+        {
+            _tree.EndUpdate();
+        }
+        _tree.Invalidate();
+
+        if (_matchUi.Count > 0)
+        {
+            _matchIndex = 0;
+            SelectMatch();
+        }
+    }
+
+    private void ExpandMatchPaths(TreeNode ui, DependencyTreeBuilder.TreeNodeData data)
+    {
+        if (_matchData.Contains(data)) _matchUi.Add(ui);
+        if (!data.HasChildren) return;
+        EnsureChildrenBuilt(ui, data);
+        for (int i = 0; i < ui.Nodes.Count && i < data.Children.Count; i++)
+        {
+            var cui = ui.Nodes[i];
+            var cdata = data.Children[i];
+            if (_matchPaths.Contains(cdata))
+            {
+                cui.Expand();   // 触发 BeforeExpand 构建真实子节点
+                ExpandMatchPaths(cui, cdata);
+            }
+            else if (_matchData.Contains(cdata))
+            {
+                _matchUi.Add(cui);
+            }
+        }
+    }
+
+    private void JumpToMatch()
+    {
+        if (_matchUi.Count == 0) { ApplySearch(); return; }
+        _matchIndex = (_matchIndex + 1) % _matchUi.Count;
+        SelectMatch();
+    }
+
+    private void SelectMatch()
+    {
+        if (_matchIndex < 0 || _matchIndex >= _matchUi.Count) return;
+        var node = _matchUi[_matchIndex];
+        node.EnsureVisible();
+        _tree.SelectedNode = node;
+        _tree.Focus();
+    }
+
+    // ================= 绘制 =================
 
     private void OnDrawNode(object? sender, DrawTreeNodeEventArgs e)
     {
@@ -202,7 +530,15 @@ public sealed class DependencyTreeForm : Form
         var font = e.Node.NodeFont ?? _tree.Font;
         bool selected = (e.State & TreeNodeStates.Selected) != 0;
         if (selected)
-            e.Graphics.FillRectangle(new SolidBrush(SelectionBg), e.Bounds);
+        {
+            using var selBrush = new SolidBrush(SelectionBg);
+            e.Graphics.FillRectangle(selBrush, e.Bounds);
+        }
+        else if (_matchData.Contains(data))
+        {
+            using var matchBrush = new SolidBrush(MatchBg);
+            e.Graphics.FillRectangle(matchBrush, e.Bounds);
+        }
 
         // 不加 EndEllipsis: 节点 Text 已含全部文本, 长内容可横向滚动查看, 悬停有完整提示
         string main = DisplayText(data);
@@ -242,9 +578,79 @@ public sealed class DependencyTreeForm : Form
         if (_isIgnored(info)) return MutedColor;
         if (!info.Found) return DangerColor;
         if (info.ArchMismatch) return WarnColor;
+        if (_conflicts.ContainsKey(SystemInfo.NormalizeName(info.Name))) return ConflictPurple;
         if (info.IsApiSet) return SysGray;
         if (info.IsSystem) return Color.FromArgb(96, 96, 96);
         return InkDark;
+    }
+
+    // ================= 详情面板 / 定位 =================
+
+    private void UpdateDetailPanel()
+    {
+        if (_tree.SelectedNode?.Tag is not DependencyTreeBuilder.TreeNodeData data)
+        {
+            _lblDetName.Text = "（未选中）";
+            return;
+        }
+
+        _lblDetName.Text = data.Name;
+
+        if (data.Info == null)
+        {
+            _lblDetStatus.Text = "根节点（主程序）";
+            _lblDetVersion.Text = "";
+            _lblDetArch.Text = "";
+            _lblDetLevel.Text = data.HasChildren ? $"直接依赖 {data.Children.Count} 个" : "无依赖";
+            _lblDetBy.Text = "";
+            _lblDetPath.Text = "";
+            _lblDetConflict.Text = "";
+            return;
+        }
+
+        var info = data.Info;
+        if (data.IsReference)
+        {
+            _lblDetStatus.Text = $"引用占位: {data.Note}";
+            _lblDetVersion.Text = "";
+            _lblDetArch.Text = "";
+            _lblDetLevel.Text = "";
+            _lblDetBy.Text = "";
+            _lblDetPath.Text = "完整展开见首次出现的节点。";
+            _lblDetConflict.Text = "";
+            return;
+        }
+
+        string status = info.Found ? "已找到" : "缺失";
+        if (_isIgnored(info)) status += " · 已忽略";
+        if (info.KnownConditional) status += " · 按需加载组件";
+        if (info.IsApiSet) status += " · API Set 虚拟 DLL";
+        if (info.IsSystem) status += " · 系统组件";
+        if (info.ArchMismatch) status += " · 架构不匹配";
+        _lblDetStatus.Text = $"状态: {status}";
+        _lblDetStatus.ForeColor = ColorFor(data);
+
+        _lblDetVersion.Text = $"版本: {info.FileVersion ?? "未知"}";
+        _lblDetArch.Text = $"架构: {PeParser.ArchToString(info.Arch)}{(info.ArchMismatch ? "（与主程序不一致）" : "")}";
+        _lblDetLevel.Text = $"层级: {info.Level}（{(info.Level == 0 ? "直接依赖" : "间接依赖")}）· {info.Status}";
+        _lblDetBy.Text = $"首次引用者: {info.RequestedBy}";
+        _lblDetPath.Text = string.IsNullOrEmpty(info.FullPath) ? "路径: （未定位）" : $"路径: {info.FullPath}";
+
+        // 版本冲突 / 多副本
+        var copies = _conflicts.GetValueOrDefault(SystemInfo.NormalizeName(info.Name));
+        if (copies is { Count: >= 2 })
+        {
+            bool diverged = VersionConflictScanner.HasVersionDivergence(copies);
+            var sb = new StringBuilder();
+            sb.AppendLine(diverged ? "⚠ 版本冲突 (同名不同版):" : "ℹ 多副本 (同名同版):");
+            foreach (var c in copies)
+                sb.AppendLine($"  [{c.Version ?? "版本未知"}] {c.Path}");
+            _lblDetConflict.Text = sb.ToString().TrimEnd();
+        }
+        else
+        {
+            _lblDetConflict.Text = "";
+        }
     }
 
     private void LocateSelected()
@@ -277,6 +683,7 @@ public sealed class DependencyTreeForm : Form
             if (info.IsSystem) tip.Append(" · 系统组件");
             if (info.ArchMismatch) tip.Append(" · 架构不匹配");
             if (info.DelayLoaded) tip.Append(" · 延迟加载");
+            if (info.FileVersion != null) tip.Append(" · 版本 ").Append(info.FileVersion);
             if (!string.IsNullOrEmpty(info.FullPath))
                 tip.AppendLine().Append("路径: ").Append(info.FullPath);
         }
@@ -296,7 +703,7 @@ public sealed class DependencyTreeForm : Form
         };
         if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-        // 节点集 = 当前筛选命中 + 根; 边两端都在集合内才输出
+        // 节点集 = 主列表当前筛选命中 + 根; 边两端都在集合内才输出
         var filtered = _filteredProvider().ToList();
         var set = filtered.Select(d => SystemInfo.NormalizeName(d.Name)).ToHashSet(StringComparer.Ordinal);
         set.Add(_rootKey);
@@ -339,5 +746,15 @@ public sealed class DependencyTreeForm : Form
         {
             MessageBox.Show(this, $"导出失败:\n{ex.Message}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _toolTip.Dispose();
+            _searchTimer.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }
