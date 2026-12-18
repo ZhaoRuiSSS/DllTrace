@@ -30,13 +30,20 @@ public sealed class MainForm : Form
     private FlowLayoutPanel _summaryPanel = null!;
     private List<(Label num, Func<int> value, Color hot)> _chips = new();
     private Panel _filterPanel = null!;
-    private ComboBox _cboStatus = null!;
-    private ComboBox _cboType = null!;
-    private ComboBox _cboStartup = null!;
-    private ComboBox _cboArch = null!;
-    private ComboBox _cboLevel = null!;
     private TextBox _txtSearch = null!;
     private Button _btnResetFilter = null!;
+
+    // ---- Excel 式复选筛选: 每个维度一个下拉按钮, 内含复选项 (默认全选) ----
+    private static readonly string[] FilterDimNames = { "状态", "类型", "启动", "层级", "架构" };
+    /// <summary>筛选维度定义: 维度名 / 选项名 / 该选项的行匹配谓词 (各维度的选项构成全集划分)。</summary>
+    private readonly List<(string Dim, string Label, Func<DllInfo, bool> Test)> _filterDefs = new();
+    /// <summary>每个维度当前勾选的选项名集合 (全部勾选 = 无过滤)。</summary>
+    private readonly Dictionary<string, HashSet<string>> _filterSel = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Button> _filterButtons = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Form> _filterPopups = new(StringComparer.Ordinal);
+    private bool _syncingFilters;
+    private DateTime _lastPopupCloseTime;
+    private string? _lastPopupCloseDim;
     private DataGridView _grid = null!;
     private TextBox _txtExportDir = null!;
     private CheckBox _chkExcludeSystem = null!;
@@ -183,7 +190,7 @@ public sealed class MainForm : Form
             Visible = false,
         };
 
-        // ---- 筛选行: 状态 / 类型 / 启动性 / 层级 / 架构不匹配 / 关键词, 可组合, 可重置 ----
+        // ---- 筛选行: Excel 式复选筛选 (五个维度下拉多选) + 关键词, 可组合, 可重置 ----
         _filterPanel = new Panel
         {
             Dock = DockStyle.Top,
@@ -192,55 +199,66 @@ public sealed class MainForm : Form
             Padding = new Padding(14, 4, 14, 0),
             Visible = false,
         };
-        var lblStatus = new Label { Text = "状态:", AutoSize = true, Location = new Point(14, 10), ForeColor = MutedColor };
-        _cboStatus = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 84, FlatStyle = FlatStyle.Flat, Location = new Point(56, 7) };
-        _cboStatus.Items.AddRange(new object[] { "全部", "仅已找到", "仅缺失", "仅按需组件" });
-        _cboStatus.SelectedIndex = 0;
-        _cboStatus.SelectedIndexChanged += (_, _) => FillGrid();
+        // 各维度选项构成全集划分, 默认全部勾选 (即无过滤)
+        _filterDefs.AddRange(new (string Dim, string Label, Func<DllInfo, bool> Test)[]
+        {
+            ("状态", "已找到",      d => d.Found),
+            ("状态", "有效缺失",    IsEffectiveMissing),
+            ("状态", "已忽略",      IsIgnoredMissing),
+            ("状态", "按需组件",    IsAutoConditional),
+            ("类型", "API Set",     d => d.IsApiSet),
+            ("类型", "系统组件",    d => d.Found && d.IsSystem && !d.IsApiSet),
+            ("类型", "应用/第三方", d => d.Found && !d.IsSystem),
+            ("类型", "未定位",      d => !d.Found),
+            ("启动", "启动必需",    d => d.RequiredAtStartup),
+            ("启动", "延迟加载",    d => !d.RequiredAtStartup),
+            ("层级", "直接依赖",    d => d.Level == 0),
+            ("层级", "间接依赖",    d => d.Level > 0),
+            ("架构", "位数正常",    d => !d.ArchMismatch),
+            ("架构", "架构不匹配",  d => d.ArchMismatch),
+        });
+        foreach (var dim in FilterDimNames)
+            _filterSel[dim] = new HashSet<string>(
+                _filterDefs.Where(f => f.Dim == dim).Select(f => f.Label), StringComparer.Ordinal);
 
-        var lblType = new Label { Text = "类型:", AutoSize = true, Location = new Point(148, 10), ForeColor = MutedColor };
-        _cboType = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 96, FlatStyle = FlatStyle.Flat, Location = new Point(190, 7) };
-        _cboType.Items.AddRange(new object[] { "全部", "仅系统组件", "仅应用/第三方", "仅 API Set" });
-        _cboType.SelectedIndex = 0;
-        _cboType.SelectedIndexChanged += (_, _) => FillGrid();
-
-        var lblStartup = new Label { Text = "启动:", AutoSize = true, Location = new Point(294, 10), ForeColor = MutedColor };
-        _cboStartup = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 98, FlatStyle = FlatStyle.Flat, Location = new Point(336, 7) };
-        _cboStartup.Items.AddRange(new object[] { "全部", "仅启动必需", "仅延迟加载" });
-        _cboStartup.SelectedIndex = 0;
-        _cboStartup.SelectedIndexChanged += (_, _) => FillGrid();
-
-        var lblLevel = new Label { Text = "层级:", AutoSize = true, Location = new Point(442, 10), ForeColor = MutedColor };
-        _cboLevel = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 82, FlatStyle = FlatStyle.Flat, Location = new Point(484, 7) };
-        _cboLevel.Items.AddRange(new object[] { "全部", "仅直接依赖", "仅间接依赖" });
-        _cboLevel.SelectedIndex = 0;
-        _cboLevel.SelectedIndexChanged += (_, _) => FillGrid();
-
-        var lblArch = new Label { Text = "架构:", AutoSize = true, Location = new Point(574, 10), ForeColor = MutedColor };
-        _cboArch = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 86, FlatStyle = FlatStyle.Flat, Location = new Point(616, 7) };
-        _cboArch.Items.AddRange(new object[] { "全部", "仅架构匹配", "仅架构不匹配" });
-        _cboArch.SelectedIndex = 0;
-        _cboArch.SelectedIndexChanged += (_, _) => FillGrid();
-
-        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(710, 10), ForeColor = MutedColor };
-        // 标签"关键词:"约 54px 宽, 输入框 x=766 保证不重叠
-        _txtSearch = new TextBox { Width = 122, Location = new Point(768, 7) };
+        var filterControls = new List<Control>();
+        int fx = 14;
+        foreach (var dim in FilterDimNames)
+        {
+            var btn = new Button
+            {
+                Text = dim + " ▾",
+                Location = new Point(fx, 6),
+                Size = new Size(92, 27),
+                FlatStyle = FlatStyle.Flat,
+                ForeColor = Color.FromArgb(55, 65, 81),
+                TextAlign = ContentAlignment.MiddleLeft,
+                Padding = new Padding(8, 0, 0, 0),
+                Margin = new Padding(0),
+            };
+            var captured = dim;
+            btn.Click += (_, _) => ToggleFilterPopup(captured, btn);
+            _filterButtons[dim] = btn;
+            filterControls.Add(btn);
+            fx += 98;
+        }
+        var lblSearch = new Label { Text = "关键词:", AutoSize = true, Location = new Point(fx + 4, 10), ForeColor = MutedColor };
+        fx += 60;
+        _txtSearch = new TextBox { Width = 122, Location = new Point(fx, 7) };
         _txtSearch.TextChanged += (_, _) => FillGrid();
-
+        fx += 128;
         _btnResetFilter = new Button
         {
             Text = "重置筛选",
-            Location = new Point(900, 6),
+            Location = new Point(fx, 6),
             Size = new Size(88, 27),
             FlatStyle = FlatStyle.Flat,
         };
         _btnResetFilter.Click += OnResetFilter;
-
-        _filterPanel.Controls.AddRange(new Control[]
-        {
-            lblStatus, _cboStatus, lblType, _cboType, lblStartup, _cboStartup, lblLevel, _cboLevel,
-            lblArch, _cboArch, lblSearch, _txtSearch, _btnResetFilter,
-        });
+        filterControls.Add(lblSearch);
+        filterControls.Add(_txtSearch);
+        filterControls.Add(_btnResetFilter);
+        _filterPanel.Controls.AddRange(filterControls.ToArray());
 
         // ---- 结果表格 ----
         _grid = new DataGridView
@@ -861,41 +879,13 @@ public sealed class MainForm : Form
     private IEnumerable<DllInfo> ApplyFilter()
     {
         IEnumerable<DllInfo> q = _results;
-        q = _cboStatus.SelectedIndex switch
+        // Excel 式复选筛选: 每个维度保留勾选的选项, 任一勾选项命中即保留该行
+        foreach (var dim in FilterDimNames)
         {
-            1 => q.Where(d => d.Found),
-            2 => q.Where(d => !d.Found && !d.KnownConditional),
-            3 => q.Where(d => d.KnownConditional),
-            _ => q,
-        };
-        q = _cboType.SelectedIndex switch
-        {
-            1 => q.Where(d => d.IsSystem),
-            2 => q.Where(d => d.Found && !d.IsSystem),
-            3 => q.Where(d => d.IsApiSet),
-            _ => q,
-        };
-        // 启动性: 仅启动必需 = 沿静态导入边可达; 仅延迟加载 = 只经延迟加载链到达
-        q = _cboStartup.SelectedIndex switch
-        {
-            1 => q.Where(d => d.RequiredAtStartup),
-            2 => q.Where(d => !d.RequiredAtStartup),
-            _ => q,
-        };
-        // 层级: 直接依赖 = exe 的导入表直接引用 (Level 0), 间接依赖 = 经依赖链引入
-        q = _cboLevel.SelectedIndex switch
-        {
-            1 => q.Where(d => d.Level == 0),
-            2 => q.Where(d => d.Level > 0),
-            _ => q,
-        };
-        // 架构: 匹配 = 位数与主程序一致; 不匹配 = 位数不一致 (实际运行时无法加载)
-        q = _cboArch.SelectedIndex switch
-        {
-            1 => q.Where(d => d.Found && !d.IsApiSet && !d.ArchMismatch),
-            2 => q.Where(d => d.ArchMismatch),
-            _ => q,
-        };
+            var sel = _filterSel[dim];
+            var defs = _filterDefs.Where(f => f.Dim == dim).ToList();
+            q = q.Where(d => defs.Any(f => sel.Contains(f.Label) && f.Test(d)));
+        }
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0)
             q = q.Where(d => d.Name.Contains(kw, StringComparison.OrdinalIgnoreCase)
@@ -928,41 +918,27 @@ public sealed class MainForm : Form
     private string FilterDescription()
     {
         var parts = new List<string>();
-        parts.Add(_cboStatus.SelectedIndex switch
+        foreach (var dim in FilterDimNames)
         {
-            1 => "状态=已找到",
-            2 => "状态=缺失",
-            _ => "状态=全部",
-        });
-        parts.Add(_cboType.SelectedIndex switch
-        {
-            1 => "类型=系统组件",
-            2 => "类型=应用/第三方",
-            3 => "类型=API Set",
-            _ => "类型=全部",
-        });
-        parts.Add(_cboStartup.SelectedIndex switch
-        {
-            1 => "启动=启动必需",
-            2 => "启动=仅延迟加载",
-            _ => "启动=全部",
-        });
-        parts.Add(_cboLevel.SelectedIndex switch
-        {
-            1 => "层级=直接依赖",
-            2 => "层级=间接依赖",
-            _ => "层级=全部",
-        });
-        parts.Add(_cboArch.SelectedIndex switch
-        {
-            1 => "架构=匹配",
-            2 => "架构=不匹配",
-            _ => "架构=全部",
-        });
+            var sel = _filterSel[dim];
+            var defs = _filterDefs.Where(f => f.Dim == dim).ToList();
+            if (sel.Count == defs.Count)
+            {
+                parts.Add($"{dim}=全部");
+                continue;
+            }
+            var names = defs.Where(f => sel.Contains(f.Label)).Select(f => f.Label).ToList();
+            parts.Add($"{dim}=" + (names.Count > 0 ? string.Join("+", names) : "无"));
+        }
         string kw = _txtSearch.Text.Trim();
         if (kw.Length > 0) parts.Add($"关键词\"{kw}\"");
         return string.Join(", ", parts);
     }
+
+    /// <summary>是否存在生效的筛选 (任一维度未全选 或 关键词非空)。</summary>
+    private bool FilterActive() =>
+        FilterDimNames.Any(dim => _filterSel[dim].Count < _filterDefs.Count(f => f.Dim == dim))
+        || _txtSearch.Text.Trim().Length > 0;
 
     /// <summary>导出选项 (排除系统 / 最小集 / 排除架构不匹配) 变化时刷新导出预估, 不影响表格。</summary>
     private void OnExportOptionChanged(object? sender, EventArgs e)
@@ -973,13 +949,127 @@ public sealed class MainForm : Form
 
     private void OnResetFilter(object? sender, EventArgs e)
     {
-        _cboStatus.SelectedIndex = 0;
-        _cboType.SelectedIndex = 0;
-        _cboStartup.SelectedIndex = 0;
-        _cboLevel.SelectedIndex = 0;
-        _cboArch.SelectedIndex = 0;
+        foreach (var dim in FilterDimNames)
+        {
+            _filterSel[dim] = new HashSet<string>(
+                _filterDefs.Where(f => f.Dim == dim).Select(f => f.Label), StringComparer.Ordinal);
+            UpdateFilterButton(dim);
+        }
         _txtSearch.Text = "";
+        FillGrid();
         SetStatus("筛选已重置。", MutedColor);
+    }
+
+    // ================= Excel 式复选筛选下拉 =================
+
+    /// <summary>打开/关闭某个维度的复选筛选面板 (点击按钮切换; 点击面板外自动关闭)。</summary>
+    private void ToggleFilterPopup(string dim, Button anchor)
+    {
+        if (_filterPopups.TryGetValue(dim, out var open) && open.Visible)
+        {
+            open.Close();
+            return;
+        }
+        // 点按钮时面板刚因失焦自动关闭的情形: 视为"关闭"而非立即重开
+        if (_lastPopupCloseDim == dim && (DateTime.Now - _lastPopupCloseTime).TotalMilliseconds < 300)
+            return;
+        CloseFilterPopups();
+
+        var defs = _filterDefs.Where(f => f.Dim == dim).ToList();
+        var sel = _filterSel[dim];
+
+        var popup = new Form
+        {
+            FormBorderStyle = FormBorderStyle.None,
+            ShowInTaskbar = false,
+            ShowIcon = false,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            StartPosition = FormStartPosition.Manual,
+            BackColor = Color.White,
+            KeyPreview = true,
+            Owner = this,
+            Size = new Size(190, 40 + defs.Count * 26 + 34),
+        };
+
+        var panel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            Padding = new Padding(10, 8, 10, 6),
+            BorderStyle = BorderStyle.FixedSingle,
+        };
+
+        var allCheck = new CheckBox { Text = "(全选)", AutoSize = true, ForeColor = MutedColor, Checked = sel.Count == defs.Count };
+        panel.Controls.Add(allCheck);
+        panel.Controls.Add(new Label { Width = 168, Height = 1, BackColor = Color.FromArgb(229, 231, 235) });
+        var itemBoxes = new List<(CheckBox Box, string Label)>();
+        foreach (var f in defs)
+        {
+            var box = new CheckBox { Text = f.Label, AutoSize = true, Checked = sel.Contains(f.Label) };
+            var captured = dim;
+            box.CheckedChanged += (_, _) =>
+            {
+                if (_syncingFilters) return;
+                if (box.Checked) sel.Add(f.Label); else sel.Remove(f.Label);
+                UpdateFilterButton(captured);
+                FillGrid();
+            };
+            itemBoxes.Add((box, f.Label));
+            panel.Controls.Add(box);
+        }
+
+        allCheck.CheckedChanged += (_, _) =>
+        {
+            _syncingFilters = true;
+            try
+            {
+                foreach (var (box, _) in itemBoxes)
+                    box.Checked = allCheck.Checked;
+                foreach (var f in defs)
+                    if (allCheck.Checked) sel.Add(f.Label); else sel.Remove(f.Label);
+            }
+            finally { _syncingFilters = false; }
+            UpdateFilterButton(dim);
+            FillGrid();
+        };
+        var done = new LinkLabel { Text = "完成", AutoSize = true, LinkColor = AccentColor, LinkBehavior = LinkBehavior.HoverUnderline };
+        done.Click += (_, _) => popup.Close();
+        panel.Controls.Add(done);
+
+        popup.Controls.Add(panel);
+        // 点击面板外任何地方 (主窗体获得焦点) → 面板失焦自动关闭
+        popup.Deactivate += (_, _) =>
+        {
+            _lastPopupCloseTime = DateTime.Now;
+            _lastPopupCloseDim = dim;
+            popup.Close();
+        };
+        popup.KeyDown += (_, e) => { if (e.KeyCode == Keys.Escape) popup.Close(); };
+
+        popup.Location = anchor.PointToScreen(new Point(0, anchor.Height + 2));
+        var wa = Screen.FromControl(anchor).WorkingArea;
+        if (popup.Right > wa.Right) popup.Location = new Point(wa.Right - popup.Width, popup.Top);
+        if (popup.Bottom > wa.Bottom) popup.Location = new Point(popup.Left, Math.Max(wa.Top, wa.Bottom - popup.Height));
+        popup.Show(this);
+        _filterPopups[dim] = popup;
+    }
+
+    private void CloseFilterPopups()
+    {
+        foreach (var p in _filterPopups.Values.Where(p => p.Visible))
+            p.Close();
+    }
+
+    private void UpdateFilterButton(string dim)
+    {
+        if (!_filterButtons.TryGetValue(dim, out var btn)) return;
+        var sel = _filterSel[dim];
+        int total = _filterDefs.Count(f => f.Dim == dim);
+        int n = _filterDefs.Count(f => f.Dim == dim && sel.Contains(f.Label));
+        btn.Text = n == total ? $"{dim} ▾" : $"{dim}({n}/{total}) ▾";
+        btn.ForeColor = n == total ? Color.FromArgb(55, 65, 81) : AccentColor;
     }
 
     private void IgnoreSelectedMissing()
@@ -1130,9 +1220,7 @@ public sealed class MainForm : Form
         _ctSource = new CancellationTokenSource();
         var ct = _ctSource.Token;
         var progress = new Progress<string>(msg => SetStatus($"正在复制: {msg}", AccentColor));
-        bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
-                         || _cboStartup.SelectedIndex != 0 || _cboLevel.SelectedIndex != 0
-                         || _cboArch.SelectedIndex != 0 || _txtSearch.Text.Trim().Length > 0;
+        bool filterActive = FilterActive();
         string scope = filterActive
             ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
             : "全部分析结果";
@@ -1250,9 +1338,7 @@ public sealed class MainForm : Form
         try
         {
             string manifestPath = Path.Combine(dir, "manifest.txt");
-            bool filterActive = _cboStatus.SelectedIndex != 0 || _cboType.SelectedIndex != 0
-                             || _cboStartup.SelectedIndex != 0 || _cboLevel.SelectedIndex != 0
-                             || _cboArch.SelectedIndex != 0 || _txtSearch.Text.Trim().Length > 0;
+            bool filterActive = FilterActive();
             string scope = filterActive
                 ? $"当前筛选 ({FilterDescription()}), {view.Count}/{_results.Count} 条"
                 : "全部分析结果";
