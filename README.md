@@ -74,10 +74,16 @@ DllTrace/
 │   ├── src/Export/           #   DLL 导出器 / manifest 清单
 │   └── src/UI/               #   主界面
 ├── DllTrace.CliTest/         # 无头冒烟测试 + 自检
-├── docs/                     # 使用说明书 / 发布方案 / 设计文件
+├── docs/                     # 使用说明书 / 开发文档 / 发布方案 / 设计文件
 ├── assets/                   # 图标源图与生成脚本
 └── 验证样例/                 # 已知答案的手动验证包
 ```
+
+## 文档
+
+- 使用说明书（面向使用者）：[docs/DllTrace使用说明书.md](docs/DllTrace使用说明书.md)
+- **开发文档**（面向开发者，含架构/接口/术语表）：[docs/开发文档.md](docs/开发文档.md)
+- 发布方案：[docs/发布方案.md](docs/发布方案.md)
 
 ## 已知限制（静态分析边界）
 
