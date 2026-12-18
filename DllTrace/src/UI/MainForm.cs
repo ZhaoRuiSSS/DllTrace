@@ -24,6 +24,18 @@ public sealed class MainForm : Form
     private static readonly Color DropZoneIdle = Color.FromArgb(239, 246, 255);   // 拖拽区平时
     private static readonly Color DropZoneHot = Color.FromArgb(219, 234, 254);    // 拖拽悬停
 
+    // ---- 表格颜色层次 ----
+    private static readonly Color InkDark = Color.FromArgb(31, 41, 55);           // 正文深灰
+    private static readonly Color SysGray = Color.FromArgb(129, 140, 155);        // 系统组件次要灰
+    private static readonly Color LevelAccent = Color.FromArgb(30, 64, 120);      // 直接依赖深蓝
+    private static readonly Color PathGray = Color.FromArgb(89, 98, 117);         // 完整路径次要灰
+    private static readonly Color DelayBlue = Color.FromArgb(59, 92, 138);        // 延迟加载蓝灰
+    private static readonly Color DangerBg = Color.FromArgb(254, 242, 242);       // 缺失行淡红底
+    private static readonly Color WarnBg = Color.FromArgb(255, 248, 233);         // 架构不匹配行淡橙底
+    private static readonly Color MutedBg = Color.FromArgb(248, 249, 250);        // 忽略/按需行淡灰底
+    private static readonly Color AltRowBg = Color.FromArgb(250, 251, 252);       // 交替行底色
+    private static readonly Font GridBoldFont = new("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
+
     // ---- 控件 ----
     private Panel _dropZone = null!;
     private Label _lblDropTitle = null!;
@@ -832,7 +844,9 @@ public sealed class MainForm : Form
             var row = _grid.Rows[rowIdx];
             row.Tag = d;
 
-            if (IsIgnoredMissing(d) || IsAutoConditional(d))
+            // 行级视觉分组: 状态前景色 + 淡色底 (缺失淡红 / 不匹配淡橙 / 忽略与按需淡灰)
+            bool ignored = IsIgnoredMissing(d) || IsAutoConditional(d);
+            if (ignored)
                 row.DefaultCellStyle.ForeColor = MutedColor;
             else if (!d.Found)
                 row.DefaultCellStyle.ForeColor = DangerColor;
@@ -840,6 +854,15 @@ public sealed class MainForm : Form
                 row.DefaultCellStyle.ForeColor = WarnColor;
             else if (d.IsSystem)
                 row.DefaultCellStyle.ForeColor = Color.FromArgb(96, 96, 96);
+            else
+                row.DefaultCellStyle.ForeColor = InkDark;
+
+            row.DefaultCellStyle.BackColor =
+                ignored ? MutedBg
+                : !d.Found ? DangerBg
+                : d.ArchMismatch ? WarnBg
+                : rowIdx % 2 == 1 ? AltRowBg
+                : Color.White;
         }
         _grid.ResumeLayout();
 
@@ -1226,15 +1249,84 @@ public sealed class MainForm : Form
     private void OnCellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
     {
         if (e.RowIndex < 0) return;
-        if (e.ColumnIndex == 2 && e.Value is bool b)
+        var d = _grid.Rows[e.RowIndex].Tag as DllInfo;
+
+        switch (e.ColumnIndex)
         {
-            e.Value = b ? "√" : "×";
-            e.FormattingApplied = true;
-        }
-        else if (e.ColumnIndex == 3 && e.Value is bool sys)
-        {
-            e.Value = sys ? "是" : "否";
-            e.FormattingApplied = true;
+            case 0: // DLL 名称: 状态色 + 问题行加粗
+                if (d == null) break;
+                if (IsIgnoredMissing(d) || IsAutoConditional(d))
+                    e.CellStyle.ForeColor = MutedColor;
+                else if (!d.Found)
+                {
+                    e.CellStyle.ForeColor = DangerColor;
+                    e.CellStyle.Font = GridBoldFont;
+                }
+                else if (d.ArchMismatch)
+                {
+                    e.CellStyle.ForeColor = WarnColor;
+                    e.CellStyle.Font = GridBoldFont;
+                }
+                else
+                    e.CellStyle.ForeColor = d.IsSystem ? Color.FromArgb(96, 96, 96) : InkDark;
+                break;
+
+            case 1: // 完整路径: 次要灰, 低于名称一档
+                e.CellStyle.ForeColor = PathGray;
+                break;
+
+            case 2: // 找到: √ 绿 / × 红, 加粗
+                if (e.Value is bool b)
+                {
+                    e.Value = b ? "√" : "×";
+                    e.FormattingApplied = true;
+                    e.CellStyle.ForeColor = b ? OkColor : DangerColor;
+                    e.CellStyle.Font = GridBoldFont;
+                }
+                break;
+
+            case 3: // 系统组件: 是 → 次要灰 (弱化), 否 → 深灰
+                if (e.Value is bool sys)
+                {
+                    e.Value = sys ? "是" : "否";
+                    e.FormattingApplied = true;
+                    e.CellStyle.ForeColor = sys ? SysGray : InkDark;
+                }
+                break;
+
+            case 4: // 架构: API Set "-" 次要灰; 不匹配橙色加粗
+                if (d != null && d.IsApiSet)
+                    e.CellStyle.ForeColor = SysGray;
+                else if (d is { ArchMismatch: true })
+                {
+                    e.CellStyle.ForeColor = WarnColor;
+                    e.CellStyle.Font = GridBoldFont;
+                }
+                else
+                    e.CellStyle.ForeColor = InkDark;
+                break;
+
+            case 5: // 层级: 0 直接依赖深蓝强调, 间接依赖次要灰
+                if (d != null)
+                    e.CellStyle.ForeColor = d.Level == 0 ? LevelAccent : MutedColor;
+                break;
+
+            case 6: // 状态/备注: 按内容着色
+                if (e.Value is string s)
+                {
+                    if (s.Contains("架构不匹配"))
+                    {
+                        e.CellStyle.ForeColor = WarnColor;
+                        e.CellStyle.Font = GridBoldFont;
+                    }
+                    else if (s.Contains("延迟加载"))
+                        e.CellStyle.ForeColor = DelayBlue;
+                    else if (s.Contains("API Set") || s.Contains("按需加载"))
+                        e.CellStyle.ForeColor = SysGray;
+                    else if (s.Contains("解析错误"))
+                        e.CellStyle.ForeColor = DangerColor;
+                }
+                break;
         }
     }
 
