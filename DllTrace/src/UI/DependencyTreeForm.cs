@@ -27,6 +27,13 @@ public sealed class DependencyTreeForm : Form
     private static readonly Font BoldFont = new("Microsoft YaHei UI", 9.5F, FontStyle.Bold);
     private static readonly Font ItalicFont = new("Microsoft YaHei UI", 9.5F, FontStyle.Italic);
     private const string DummyMarker = "__dummy__";
+    private readonly ToolTip _toolTip = new()
+    {
+        AutoPopDelay = 10000,
+        InitialDelay = 400,
+        ReshowDelay = 150,
+        ShowAlways = true,
+    };
 
     // 与 MainForm 表格配色保持一致
     private static readonly Color InkDark = Color.FromArgb(31, 41, 55);
@@ -71,11 +78,16 @@ public sealed class DependencyTreeForm : Form
             BorderStyle = BorderStyle.None,
             BackColor = Color.White,
             HideSelection = false,
-            ItemHeight = 22,
+            ItemHeight = 24,          // 更宽松的行距
+            Indent = 26,              // 更清晰的层级缩进
+            ShowLines = true,         // 层级连线
+            ShowPlusMinus = true,
         };
         _tree.DrawNode += OnDrawNode;
         _tree.BeforeExpand += OnBeforeExpand;
         _tree.NodeMouseDoubleClick += OnNodeDoubleClick;
+        _tree.NodeMouseHover += OnNodeHover;
+        _tree.MouseLeave += (_, _) => _toolTip.RemoveAll();
 
         var rootUi = CreateUiNode(rootData, bold: true);
         _tree.Nodes.Add(rootUi);
@@ -143,7 +155,9 @@ public sealed class DependencyTreeForm : Form
 
     private static TreeNode CreateUiNode(DependencyTreeBuilder.TreeNodeData data, bool bold = false)
     {
-        var node = new TreeNode(data.Name)
+        // 关键: Text 必须包含全部绘制文本 (引用前缀 + 名称 + 延迟标注),
+        // 否则 TreeView 按 Text 宽度计算节点 Bounds, 绘制内容会被截断
+        var node = new TreeNode(DisplayText(data) + DelaySuffix(data))
         {
             Tag = data,
         };
@@ -190,25 +204,35 @@ public sealed class DependencyTreeForm : Form
         if (selected)
             e.Graphics.FillRectangle(new SolidBrush(SelectionBg), e.Bounds);
 
-        string main = data.IsReference ? data.Name : data.Name;
-        if (data.IsReference)
-            main = data.Note == "循环引用" ? $"↻ {data.Name}（循环引用）"
-                 : data.Note == "上限" ? data.Name
-                 : $"↗ {data.Name}（已在上层展开）";
-
+        // 不加 EndEllipsis: 节点 Text 已含全部文本, 长内容可横向滚动查看, 悬停有完整提示
+        string main = DisplayText(data);
         TextRenderer.DrawText(e.Graphics, main, font, e.Bounds, ColorFor(data),
-            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-        // 延迟加载边: 追加蓝灰标注
-        if (data.Delayed && !data.IsReference)
+        // 延迟加载边: 追加蓝灰标注 (后缀计入节点 Text 宽度, 不会被 Bounds 截断)
+        string suffix = DelaySuffix(data);
+        if (suffix.Length > 0)
         {
-            int offset = TextRenderer.MeasureText(main, font).Width + 6;
+            int offset = TextRenderer.MeasureText(main, font, Size.Empty, TextFormatFlags.NoPadding).Width;
             var rect = new Rectangle(e.Bounds.X + offset, e.Bounds.Y,
                 Math.Max(e.Bounds.Width - offset, 120), e.Bounds.Height);
-            TextRenderer.DrawText(e.Graphics, "（延迟加载）", font, rect, DelayBlue,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(e.Graphics, suffix, font, rect, DelayBlue,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
     }
+
+    private static string DisplayText(DependencyTreeBuilder.TreeNodeData d)
+    {
+        if (d.IsReference)
+            return d.Note == "循环引用" ? $"↻ {d.Name}（循环引用）"
+                 : d.Note == "上限" ? d.Name
+                 : $"↗ {d.Name}（已在上层展开）";
+        return d.Name;
+    }
+
+    /// <summary>延迟加载标注 (绘制为独立颜色后缀, 已计入节点 Text 宽度)。</summary>
+    private static string DelaySuffix(DependencyTreeBuilder.TreeNodeData d) =>
+        !d.IsReference && d.Delayed ? "（延迟加载）" : "";
 
     private Color ColorFor(DependencyTreeBuilder.TreeNodeData d)
     {
@@ -233,6 +257,32 @@ public sealed class DependencyTreeForm : Form
     {
         if (e.Node is not null && e.Node.Tag is DependencyTreeBuilder.TreeNodeData data && !data.IsReference)
             _locateInGrid(data.Name);
+    }
+
+    /// <summary>悬停节点时给出完整提示: 全名 + 状态 + 路径 (名称截断时尤其实用)。</summary>
+    private void OnNodeHover(object? sender, TreeNodeMouseHoverEventArgs e)
+    {
+        if (e.Node?.Tag is not DependencyTreeBuilder.TreeNodeData data)
+        {
+            _toolTip.RemoveAll();
+            return;
+        }
+
+        var tip = new StringBuilder();
+        tip.Append(data.IsReference ? $"引用节点: {data.Name}" : data.Name);
+        if (data.Info is { } info)
+        {
+            tip.AppendLine().Append("状态: ").Append(info.Found ? "已找到" : "缺失");
+            if (info.IsApiSet) tip.Append(" · API Set 虚拟 DLL");
+            if (info.IsSystem) tip.Append(" · 系统组件");
+            if (info.ArchMismatch) tip.Append(" · 架构不匹配");
+            if (info.DelayLoaded) tip.Append(" · 延迟加载");
+            if (!string.IsNullOrEmpty(info.FullPath))
+                tip.AppendLine().Append("路径: ").Append(info.FullPath);
+        }
+        if (data.Note != null && data.Note != "上限")
+            tip.AppendLine().Append($"说明: {data.Note}");
+        _toolTip.SetToolTip(_tree, tip.ToString());
     }
 
     /// <summary>导出当前筛选可见子图为 Mermaid graph TD 文本 (.mmd)。</summary>
