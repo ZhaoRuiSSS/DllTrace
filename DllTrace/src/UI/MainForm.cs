@@ -305,6 +305,7 @@ public sealed class MainForm : Form
         _grid.Columns[5].FillWeight = 5;
         _grid.Columns[6].FillWeight = 17;
         _grid.CellFormatting += OnCellFormatting;
+        _grid.CellPainting += OnHeaderPaint;            // 表头自绘: 排序箭头加大加色
         _grid.CellDoubleClick += OnGridDoubleClick;
         _grid.ColumnHeaderMouseClick += OnHeaderSort;   // 点击表头排序
         _grid.AllowDrop = true;
@@ -845,13 +846,6 @@ public sealed class MainForm : Form
         // 统计卡片与筛选联动: 每次筛选变化 (FillGrid 由各筛选控件事件触发) 同步刷新卡片数字
         FillSummary();
 
-        // 表头排序指示符
-        foreach (DataGridViewColumn col in _grid.Columns)
-        {
-            col.HeaderCell.SortGlyphDirection =
-                col.Name == _sortColumn ? (_sortAsc ? SortOrder.Ascending : SortOrder.Descending) : SortOrder.None;
-        }
-
         // 导出按钮跟随筛选结果: 空结果不可导出
         _btnExport.Enabled = view.Count > 0 && !_busy;
         _btnExport.Text = view.Count > 0
@@ -925,6 +919,55 @@ public sealed class MainForm : Form
 
     /// <summary>命中内置知识库的"运行时按需加载"组件 (自动归类, 不计入缺失, 无需用户手动忽略)。</summary>
     private bool IsAutoConditional(DllInfo d) => !d.Found && d.KnownConditional;
+
+    /// <summary>
+    /// 表头自绘: 排序列画蓝色高亮背景 + 大号实心箭头（内置 SortGlyph 只有几像素的浅灰小三角,
+    /// 在 EnableHeadersVisualStyles=false 下几乎不可见）; 未排序列画浅灰双三角提示可排序。
+    /// </summary>
+    private void OnHeaderPaint(object? sender, DataGridViewCellPaintingEventArgs e)
+    {
+        if (e.RowIndex != -1 || e.ColumnIndex < 0 || e.ColumnIndex >= _grid.Columns.Count || e.Graphics is null) return;
+        var col = _grid.Columns[e.ColumnIndex];
+        bool sorted = col.Name == _sortColumn;
+
+        e.Handled = true;
+        e.Paint(e.ClipBounds, DataGridViewPaintParts.Background | DataGridViewPaintParts.Border);
+        using (var bg = new SolidBrush(sorted ? Color.FromArgb(219, 234, 254) : Color.FromArgb(249, 250, 251)))
+            e.Graphics.FillRectangle(bg, e.CellBounds);
+        e.Paint(e.ClipBounds, DataGridViewPaintParts.Border);   // 填充后重画边框
+
+        var textBounds = new Rectangle(e.CellBounds.X + 6, e.CellBounds.Y, e.CellBounds.Width - 6, e.CellBounds.Height);
+        TextRenderer.DrawText(e.Graphics, col.HeaderText,
+            _grid.ColumnHeadersDefaultCellStyle.Font, textBounds,
+            sorted ? AccentColor : Color.FromArgb(55, 65, 81),
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+        // 箭头区域: 靠右, 垂直居中
+        const float W = 12f, H = 8f;                            // 排序列实心三角尺寸
+        float cx = e.CellBounds.Right - W - 10f;
+        float cy = e.CellBounds.Top + e.CellBounds.Height / 2f;
+
+        if (sorted)
+        {
+            using var brush = new SolidBrush(AccentColor);
+            e.Graphics.FillPolygon(brush,
+                _sortAsc ? TriUp(cx, cy, W, H) : TriDown(cx, cy, W, H));
+        }
+        else
+        {
+            // 可排序提示: 上下两个小实心三角, 低对比灰
+            const float w2 = 8f, h2 = 4f;
+            using var brush = new SolidBrush(Color.FromArgb(203, 213, 225));
+            e.Graphics.FillPolygon(brush, TriUp(cx + (W - w2) / 2, cy - h2 - 1f, w2, h2));
+            e.Graphics.FillPolygon(brush, TriDown(cx + (W - w2) / 2, cy + 1f, w2, h2));
+        }
+    }
+
+    private static PointF[] TriUp(float cx, float cy, float w, float h) =>
+        new[] { new PointF(cx, cy + h / 2), new PointF(cx + w, cy + h / 2), new PointF(cx + w / 2, cy - h / 2) };
+
+    private static PointF[] TriDown(float cx, float cy, float w, float h) =>
+        new[] { new PointF(cx, cy - h / 2), new PointF(cx + w, cy - h / 2), new PointF(cx + w / 2, cy + h / 2) };
 
     private void OnHeaderSort(object? sender, DataGridViewCellMouseEventArgs e)
     {
