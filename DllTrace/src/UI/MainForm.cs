@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 using DllTrace.Core;
@@ -472,6 +474,51 @@ public sealed class MainForm : Form
 
     // ================= 拖拽支持 =================
 
+    // ---- 快捷方式 (.lnk) 解析：COM IShellLinkW + IPersistFile ----
+    [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+    private class ShellLinkCom { }
+
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
+    {
+        // 仅需 GetPath（vtable 首个方法，后续成员无需声明）
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder pszFile, int cch, IntPtr pfd, uint fFlags);
+    }
+
+    [ComImport, Guid("0000010B-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IPersistFile
+    {
+        // IPersist
+        void GetClassID(out Guid pClassID);
+        // IPersistFile（后续成员无需声明）
+        [PreserveSig] int IsDirty();
+        [PreserveSig] int Load([MarshalAs(UnmanagedType.LPWStr)] string pszFileName, uint dwMode);
+    }
+
+    /// <summary>解析 .lnk 快捷方式的目标路径；失败返回 null。支持最多 4 层 .lnk 嵌套。</summary>
+    private static string? ResolveShortcut(string lnkPath)
+    {
+        string current = lnkPath;
+        for (int depth = 0; depth < 4 && Path.GetExtension(current).Equals(".lnk", StringComparison.OrdinalIgnoreCase); depth++)
+        {
+            string? target = null;
+            try
+            {
+                var link = (IShellLinkW)new ShellLinkCom();
+                var persist = (IPersistFile)link;
+                if (persist.Load(current, 0 /* STGM_READ */) != 0) return null;
+                var sb = new StringBuilder(1024);
+                link.GetPath(sb, sb.Capacity, IntPtr.Zero, 0 /* SLGP_DEFAULT */);
+                target = sb.ToString();
+            }
+            catch { return null; }
+            if (string.IsNullOrWhiteSpace(target)) return null;
+            current = Environment.ExpandEnvironmentVariables(target.Trim());
+        }
+        return current;
+    }
+
+
     private void OnFormDragEnter(object? sender, DragEventArgs e)
     {
         if (_busy) { e.Effect = DragDropEffects.None; return; }
@@ -505,13 +552,8 @@ public sealed class MainForm : Form
         string file = files[0];
         string ext = Path.GetExtension(file).ToLowerInvariant();
 
-        if (ext == ".lnk")
-        {
-            MessageBox.Show(this, "不支持快捷方式文件，请直接拖拽实际的 exe 文件。", "提示",
-                MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
-        if (ext is not (".exe" or ".dll"))
+        // .lnk 快捷方式由 AnalyzeInternal 统一解析到真实目标
+        if (ext is not (".lnk" or ".exe" or ".dll"))
         {
             MessageBox.Show(this, $"「{Path.GetFileName(file)}」不是 exe/dll 文件，无法分析。", "提示",
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -524,15 +566,15 @@ public sealed class MainForm : Form
     {
         _dropZone.BackColor = DropZoneIdle;
         _lblDropTitle.Text = string.IsNullOrEmpty(_exePath)
-            ? "将 EXE 文件拖拽到窗口任意位置，或点击此处选择"
-            : "将 EXE 文件拖拽到窗口任意位置，或点击此处更换";
+            ? "将 EXE 文件或其快捷方式拖拽到窗口任意位置，或点击此处选择"
+            : "将 EXE 文件或其快捷方式拖拽到窗口任意位置，或点击此处更换";
         _dropZone.Invalidate();
     }
 
     private void UpdateDropZoneTarget()
     {
         _lblDropTarget.Text = _exePath;
-        _lblDropTitle.Text = "将 EXE 文件拖拽到窗口任意位置，或点击此处更换";
+        _lblDropTitle.Text = "将 EXE 文件或其快捷方式拖拽到窗口任意位置，或点击此处更换";
     }
 
     // ================= 文件选择 / 分析 =================
@@ -587,6 +629,30 @@ public sealed class MainForm : Form
             ShowError($"路径非法: {ex.Message}", "错误");
             return;
         }
+
+        // ---- 快捷方式 (.lnk)：解析到真实目标 ----
+        if (Path.GetExtension(full).Equals(".lnk", StringComparison.OrdinalIgnoreCase))
+        {
+            string? target = ResolveShortcut(full);
+            if (string.IsNullOrWhiteSpace(target))
+            {
+                ShowError($"无法解析快捷方式:\n{full}\n可能指向虚拟位置（如控制面板项），请直接拖入实际的 exe 文件。", "提示");
+                return;
+            }
+            if (!File.Exists(target))
+            {
+                ShowError($"快捷方式指向的文件不存在:\n{target}\n目标程序可能已被移动或卸载。", "提示");
+                return;
+            }
+            try { full = Path.GetFullPath(target); }
+            catch (Exception ex)
+            {
+                ShowError($"快捷方式目标路径非法: {ex.Message}", "错误");
+                return;
+            }
+            SetStatus($"已解析快捷方式 → {full}", MutedColor);
+        }
+
         if (Path.GetExtension(full).ToLowerInvariant() is not (".exe" or ".dll"))
         {
             ShowError("请选择 .exe 可执行文件（也支持直接分析 .dll）。", "提示");
