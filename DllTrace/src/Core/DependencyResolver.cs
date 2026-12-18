@@ -57,6 +57,12 @@ public sealed class DependencyResolver
     private readonly Dictionary<string, DllInfo> _visited = new(StringComparer.Ordinal); // key: 规范化名称
     private readonly Queue<(string name, string parent, int level, bool delayed)> _queue = new();
 
+    /// <summary>根节点键（exe 文件名的规范化形式）。Analyze 之后有效。</summary>
+    public string RootKey { get; private set; } = "";
+
+    /// <summary>完整依赖边列表（父键, 子键, 是否延迟加载边），键为规范化名称，供树形视图与图导出使用。Analyze 之后有效。</summary>
+    public IReadOnlyList<(string Parent, string Child, bool Delayed)> Edges => _edges;
+
     public DependencyResolver(string exePath, PeInfo exePe)
     {
         _exeDir = Path.GetDirectoryName(Path.GetFullPath(exePath)) ?? Environment.CurrentDirectory;
@@ -76,6 +82,7 @@ public sealed class DependencyResolver
 
         // 根节点：exe 自身的直接依赖（静态导入 + 延迟导入）
         string rootKey = SystemInfo.NormalizeName(Path.GetFileName(exePath));
+        RootKey = rootKey;
         foreach (var name in exePe.ImportDlls) Enqueue(name, Path.GetFileName(exePath), 0, false, rootKey, false);
         foreach (var name in exePe.DelayImportDlls) Enqueue(name, Path.GetFileName(exePath), 0, true, rootKey, true);
 

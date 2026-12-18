@@ -86,6 +86,10 @@ public sealed class MainForm : Form
     // 表格排序状态: null = 默认排序 (层级->名称)
     private string? _sortColumn;
     private bool _sortAsc = true;
+    private Button _btnTree = null!;
+    private IReadOnlyList<(string Parent, string Child, bool Delayed)>? _treeEdges;
+    private string _treeRootKey = "";
+    private string _treeRootName = "";
 
     public MainForm()
     {
@@ -179,8 +183,21 @@ public sealed class MainForm : Form
         };
         _btnReanalyze.FlatAppearance.BorderSize = 0;
         _btnReanalyze.Click += OnAnalyze;
+        _btnTree = new Button
+        {
+            Text = "依赖树",
+            Size = new Size(96, 30),
+            FlatStyle = FlatStyle.Flat,
+            Enabled = false,
+        };
+        _btnTree.FlatAppearance.BorderColor = Color.FromArgb(209, 213, 219);
+        _btnTree.Click += OnShowTree;
         _dropZone.Resize += (_, _) =>
-            _btnReanalyze.Location = new Point(_dropZone.Width - _btnReanalyze.Width - 16, 18);
+        {
+            int right = _dropZone.Width - _btnReanalyze.Width - 16;
+            _btnReanalyze.Location = new Point(right, 18);
+            _btnTree.Location = new Point(right - 8 - _btnTree.Width, 18);
+        };
 
         // 修复: Panel 的 Click 不会被子控件 (Label) 触发 —— 拖拽区文字是 Label,
         // 点在文字上时必须把点击转发给浏览处理, 否则"点击此处更换"无响应。
@@ -192,6 +209,7 @@ public sealed class MainForm : Form
         _dropZone.Controls.Add(_lblDropTitle);
         _dropZone.Controls.Add(_lblDropTarget);
         _dropZone.Controls.Add(_btnReanalyze);
+        _dropZone.Controls.Add(_btnTree);
 
         // ---- 摘要统计条 ----
         _summaryPanel = new FlowLayoutPanel
@@ -703,6 +721,9 @@ public sealed class MainForm : Form
             var (dlls, _) = await Task.Run(() => resolver.Analyze(full, pe, progress, ct), ct);
 
             _results = dlls;
+            _treeEdges = resolver.Edges;
+            _treeRootKey = resolver.RootKey;
+            _treeRootName = Path.GetFileName(full);
             _summaryPanel.Visible = true;
             _filterPanel.Visible = true;
             FillSummary();
@@ -1338,6 +1359,39 @@ public sealed class MainForm : Form
         if (e.RowIndex >= 0) OpenRowFolder();
     }
 
+    // ================= 依赖树视图 =================
+
+    /// <summary>打开依赖树窗口 (无模态, 可与主列表对照)。</summary>
+    private void OnShowTree(object? sender, EventArgs e)
+    {
+        if (_busy || _results.Count == 0 || _treeEdges == null) return;
+        var form = new DependencyTreeForm(
+            _treeRootName, _treeRootKey, _treeEdges, _results,
+            FilteredView,
+            LocateInGrid,
+            d => IsIgnoredMissing(d) || IsAutoConditional(d));
+        form.Show(this);
+    }
+
+    /// <summary>在主列表中定位指定 DLL (清空选择 → 选中 → 滚动到可见)。</summary>
+    public void LocateInGrid(string dllName)
+    {
+        foreach (DataGridViewRow row in _grid.Rows)
+        {
+            if (row.Tag is DllInfo d &&
+                string.Equals(d.Name, dllName, StringComparison.OrdinalIgnoreCase))
+            {
+                _grid.ClearSelection();
+                row.Selected = true;
+                row.Cells[0].Selected = true;
+                int target = Math.Max(0, row.Index - 5);
+                if (_grid.FirstDisplayedScrollingRowIndex >= 0)
+                    _grid.FirstDisplayedScrollingRowIndex = target;
+                Activate();
+                break;
+            }
+        }
+    }
     private void OpenRowFolder()
     {
         var d = SelectedDll;
@@ -1588,6 +1642,7 @@ public sealed class MainForm : Form
         _busy = busy;
         Cursor = busy ? Cursors.WaitCursor : Cursors.Default;
         _btnReanalyze.Enabled = !busy && !string.IsNullOrEmpty(_exePath);
+        _btnTree.Enabled = !busy && _results.Count > 0;
         _btnExport.Enabled = !busy && ApplyFilter().Any();
         _btnManifestOnly.Enabled = !busy && ApplyFilter().Any();
         _dropZone.Enabled = !busy;

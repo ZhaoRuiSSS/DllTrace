@@ -20,6 +20,18 @@ if (pe.Error != null) return 2;
 var resolver = new DependencyResolver(target, pe);
 var (dlls, log) = resolver.Analyze(target, pe);
 
+// 依赖树投影冒烟验证 (真实数据)
+var treeSmoke = DependencyTreeBuilder.Build(
+    resolver.RootKey, Path.GetFileName(target), resolver.Edges,
+    dlls.ToDictionary(d => SystemInfo.NormalizeName(d.Name), StringComparer.Ordinal));
+int CountTreeNodes(DependencyTreeBuilder.TreeNodeData n)
+{
+    int c = 1;
+    foreach (var ch in n.Children) c += CountTreeNodes(ch);
+    return c;
+}
+Console.WriteLine($"依赖树投影: {CountTreeNodes(treeSmoke)} 个树节点 (依赖 {dlls.Count} 个, 含引用/循环占位)");
+
 Console.WriteLine($"\n依赖总数: {dlls.Count}");
 Console.WriteLine($"已找到: {dlls.Count(d => d.Found)}  缺失: {dlls.Count(d => !d.Found)}  系统组件: {dlls.Count(d => d.Found && d.IsSystem)}  架构不匹配: {dlls.Count(d => d.ArchMismatch)}");
 
@@ -178,6 +190,50 @@ internal static class SelfTest
         Check(rec2.First(r => r.Dll.Name == "badarch.dll").Outcome is CopyOutcome.Success or CopyOutcome.Overwritten,
             "导出: 未勾选排除时架构不匹配 DLL 照常复制");
         try { Directory.Delete(miniRoot, true); } catch { }
+
+        // 7. 依赖树投影: 菱形去重 / 循环引用 / 延迟边 / 重复边去重 / 静态在前排序
+        var treeDlls = new List<DllInfo>
+        {
+            new() { Name = "b.dll", Found = true },
+            new() { Name = "c.dll", Found = true },
+            new() { Name = "d.dll", Found = true },
+            new() { Name = "x.dll", Found = true },
+            new() { Name = "y.dll", Found = true },
+        };
+        var treeByKey = treeDlls.ToDictionary(d => SystemInfo.NormalizeName(d.Name), StringComparer.Ordinal);
+        string B = SystemInfo.NormalizeName("b.dll"), C = SystemInfo.NormalizeName("c.dll");
+        string D = SystemInfo.NormalizeName("d.dll"), X = SystemInfo.NormalizeName("x.dll");
+        string Y = SystemInfo.NormalizeName("y.dll");
+        var treeEdges = new List<(string Parent, string Child, bool Delayed)>
+        {
+            ("root", B, false),
+            ("root", C, false),
+            ("root", X, false),
+            (B, D, false),
+            (C, D, false),              // 菱形: D 第二次出现应为引用节点
+            (X, X, false),              // 自环: 循环引用
+            (X, Y, true),               // 延迟边
+            (X, Y, true),               // 完全相同的重复边应去重
+        };
+        var treeRoot = DependencyTreeBuilder.Build("root", "app.exe", treeEdges, treeByKey);
+
+        Check(treeRoot.Info == null && treeRoot.Children.Count == 3, "树投影: 根节点含 3 个直接子节点");
+        var nodeB = treeRoot.Children[0];
+        var nodeC = treeRoot.Children[1];
+        var nodeX = treeRoot.Children[2];
+        Check(nodeB.Name == B && nodeB.Children.Count == 1 && !nodeB.Children[0].IsReference,
+            "树投影: B 下的 D 首次出现完整展开");
+        var refD = nodeC.Children[0];
+        Check(refD.IsReference && refD.Note == "已在上层展开" && refD.Info != null && refD.Children.Count == 0,
+            "树投影: C 下的 D 为引用占位 (菱形依赖去重)");
+        Check(nodeX.Children.Count == 2, "树投影: 重复延迟边去重后 X 仅 2 个子节点");
+        Check(nodeX.Children[0].IsReference && nodeX.Children[0].Note == "循环引用",
+            "树投影: X→X 自环标记为循环引用");
+        var nodeY = nodeX.Children[1];
+        Check(!nodeY.IsReference && nodeY.Delayed && nodeY.Children.Count == 0,
+            "树投影: 延迟边标志传递到节点且无子树");
+        Check(nodeB.Children[0].Name == D && nodeB.Children[0].Delayed == false,
+            "树投影: 静态边默认在前");
 
         try { Directory.Delete(tmpDir, true); } catch { }
         Console.WriteLine($"\n结果: {_fail} 项失败");
